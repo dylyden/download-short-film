@@ -1,0 +1,19 @@
+# Ignore heavy binaries, user data, and secrets so updates stay fast and safe
+.env
+license.key
+server.log
+*.bak
+*.updating
+__pycache__/
+*.pyc
+downloads/
+thumbnails/
+python311/
+flaresolverr_bin/
+bin/
+fonts/
+novelquick_page.html
+bank_qr.jpg
+bank_qr.png
+test_*.py
+

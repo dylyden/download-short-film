@@ -1,0 +1,696 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <title>Download Short Film V18+</title>
+    <!-- Google Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Kantumruy+Pro:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Battambang:wght@400;700;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- FontAwesome for Icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link rel="stylesheet" href="/static/style.css?v=4.0">
+    <style>
+        /* Header Status Group & Auto Shutdown Switch */
+        .header-status-group {
+            display: flex;
+            flex-direction: column;
+            align-items: stretch;
+            gap: 5px;
+        }
+        .auto-shutdown-toggle {
+            cursor: pointer;
+            user-select: none;
+            transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+            box-sizing: border-box;
+            width: 100%;
+        }
+        .auto-shutdown-toggle:hover {
+            background: rgba(255, 255, 255, 0.06);
+            border-color: rgba(255, 255, 255, 0.18);
+        }
+        .auto-shutdown-toggle input[type="checkbox"] {
+            position: absolute;
+            opacity: 0;
+            width: 0;
+            height: 0;
+            pointer-events: none;
+            margin: 0;
+        }
+        .auto-shutdown-toggle .toggle-switch {
+            width: 22px;
+            height: 12px;
+            background: rgba(255, 255, 255, 0.12);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 12px;
+            position: relative;
+            display: inline-flex;
+            align-items: center;
+            flex-shrink: 0;
+            transition: all 0.25s ease;
+        }
+        .auto-shutdown-toggle .toggle-slider {
+            width: 7px;
+            height: 7px;
+            background: #7e8299;
+            border-radius: 50%;
+            position: absolute;
+            left: 2px;
+            transition: transform 0.25s cubic-bezier(0.34, 1.56, 0.64, 1), background 0.25s ease, box-shadow 0.25s ease;
+        }
+        .auto-shutdown-toggle input[type="checkbox"]:checked + .toggle-switch {
+            background: rgba(239, 68, 68, 0.25);
+            border-color: rgba(239, 68, 68, 0.6);
+        }
+        .auto-shutdown-toggle input[type="checkbox"]:checked + .toggle-switch .toggle-slider {
+            transform: translateX(9px);
+            background: var(--accent-red, #ef4444);
+            box-shadow: 0 0 8px var(--accent-red, #ef4444);
+        }
+        .auto-shutdown-toggle input[type="checkbox"]:checked ~ .status-label {
+            color: #ff7675;
+            font-weight: 600;
+        }
+        .auto-shutdown-toggle.active,
+        .auto-shutdown-toggle:has(input[type="checkbox"]:checked) {
+            background: rgba(239, 68, 68, 0.08);
+            border-color: rgba(239, 68, 68, 0.4);
+            box-shadow: 0 0 12px rgba(239, 68, 68, 0.15);
+        }
+
+        /* Modal Styles */
+        .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.7); z-index: 2000; align-items: center; justify-content: center; backdrop-filter: blur(5px); }
+        .modal-overlay.active { display: flex; }
+        .modal-content { background-color: #121216; border: 1px solid #24242e; border-radius: 12px; width: 90%; max-width: 800px; max-height: 80vh; display: flex; flex-direction: column; box-shadow: 0 10px 40px rgba(0,0,0,0.8); }
+        .modal-header { padding: 20px; border-bottom: 1px solid #24242e; display: flex; justify-content: space-between; align-items: center; }
+        .modal-header h3 { margin: 0; color: #fff; font-size: 20px; }
+        .close-btn { background: none; border: none; color: #a0a0b0; font-size: 28px; cursor: pointer; transition: color 0.2s; }
+        .close-btn:hover { color: #e63946; }
+        .modal-body { padding: 20px; overflow-y: auto; }
+        .domain-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 16px; }
+        .domain-card { display: flex; align-items: center; gap: 16px; background-color: #1a1a24; padding: 12px 16px; border-radius: 8px; border: 1px solid #2a2a36; text-decoration: none; transition: transform 0.2s, border-color 0.2s; }
+        .domain-card:hover { transform: translateY(-3px); border-color: #e5a93b; background-color: #20202d; }
+        .domain-logo { width: 40px; height: 40px; border-radius: 8px; object-fit: contain; background: #fff; padding: 2px; }
+        .domain-info { display: flex; flex-direction: column; }
+        .domain-name { color: #fff; font-weight: 600; font-size: 16px; }
+        .domain-url { color: #a0a0b0; font-size: 12px; font-family: var(--font-mono); }
+
+
+        
+        .btn-gradient-red { font-family: 'Outfit', 'Kantumruy Pro', sans-serif;
+            background: rgba(244, 67, 54, 0.15);
+            color: #ff5252;
+            border: 1px solid rgba(244, 67, 54, 0.3);
+            border-radius: 8px;
+            transition: transform 0.2s, background 0.2s, border-color 0.2s;
+        }
+        .btn-gradient-red:hover {
+            transform: translateY(-2px);
+            background: rgba(244, 67, 54, 0.25);
+            border-color: rgba(244, 67, 54, 0.5);
+        }
+        .btn-gradient-cyan {
+            background: rgba(6, 182, 212, 0.15);
+            color: #22d3ee;
+            border: 1px solid rgba(6, 182, 212, 0.3);
+            box-shadow: none;
+            font-weight: 600;
+            font-family: 'Kantumruy Pro', 'Outfit', sans-serif;
+            font-size: 16px;
+            padding: 10px 24px;
+            border-radius: 8px;
+            transition: transform 0.2s, background 0.2s, border-color 0.2s;
+        }
+        .btn-gradient-cyan:hover {
+            transform: translateY(-2px);
+            background: rgba(6, 182, 212, 0.25);
+            border-color: rgba(6, 182, 212, 0.5);
+            color: #22d3ee;
+        }
+    </style>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="app-header">
+            <div class="header-logo">
+                <i class="fa-solid fa-cloud-arrow-down logo-icon animate-pulse"></i>
+                <span class="logo-text">ដោនឡូតរឿង <span class="version-tag">By Den</span></span>
+            </div>
+            <div class="header-actions" style="display: flex; gap: 12px; align-items: center;">
+
+                <button id="btn-shutdown" class="btn btn-gradient-red" onclick="shutdownApp()"><i class="fa-solid fa-power-off"></i> បិទកម្មវិធី</button>
+                <button id="btn-open-domains" class="btn btn-gradient-cyan">
+                    <i class="fa-solid fa-globe"></i> ចូលមើល Website រឿង
+                </button>
+                <button id="btn-open-settings" class="btn btn-gradient-cyan" style="background: rgba(147, 51, 234, 0.15); color: #c084fc; border-color: rgba(147, 51, 234, 0.3);">
+                    <i class="fa-solid fa-brain"></i> AI Settings
+                </button>
+                <button id="btn-check-update" class="btn btn-gradient-cyan" style="background: rgba(16, 185, 129, 0.15); color: #34d399; border-color: rgba(16, 185, 129, 0.35); position: relative;">
+                    <i class="fa-solid fa-cloud-arrow-up"></i> Check Update
+                    <span id="update-notify-dot" style="display: none; position: absolute; top: -4px; right: -4px; width: 10px; height: 10px; background: #f59e0b; border-radius: 50%; box-shadow: 0 0 8px #f59e0b;"></span>
+                </button>
+                <div class="header-status-group">
+                    <div class="header-status" id="ws-status">
+                        <span class="status-indicator disconnected"></span>
+                        <span class="status-label">Disconnected</span>
+                    </div>
+                    <label class="header-status auto-shutdown-toggle" id="auto-shutdown-wrapper" title="បិទកុំព្យូទ័រស្វ័យប្រវត្ត (Auto Shutdown PC)">
+                        <input type="checkbox" id="toggle-auto-shutdown">
+                        <span class="toggle-switch">
+                            <span class="toggle-slider"></span>
+                        </span>
+                        <span class="status-label">Auto Shutdown</span>
+                    </label>
+                </div>
+            </div>
+        </header>
+
+        <!-- Main Workspace Grid -->
+        <main class="app-workspace">
+            <!-- Left Panel: Search & Episodes Selection -->
+            <div class="panel-left">
+                <!-- Search Input Panel -->
+                <section class="panel search-panel">
+                    <div class="panel-header">
+                        <h2 class="panel-title"><i class="fa-solid fa-magnifying-glass"></i> SEARCH DRAMA</h2>
+                    </div>
+                    <div class="panel-content search-form">
+                        <div class="input-group search-input-group">
+                            <textarea id="search-query" rows="1" placeholder="Enter Drama Title or paste one or more URLs (one per line)..." autocomplete="off" spellcheck="false"></textarea>
+                            <button class="btn btn-primary" id="btn-search">
+                                <i class="fa-solid fa-search"></i> Search
+                            </button>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Search Results Select Modal/List -->
+                <section class="panel results-panel hidden" id="results-panel">
+                    <div class="panel-header">
+                        <h2 class="panel-title" id="results-panel-title"><i class="fa-solid fa-list"></i> SELECT MATCHING SHOW</h2>
+                        <div class="results-actions" id="results-actions" style="display: flex; align-items: center; gap: 8px;">
+                            <span class="badge" id="results-count-badge" style="display: none;">0 SHOWS</span>
+                        </div>
+                    </div>
+                    <div class="panel-content">
+                        <div class="results-list" id="search-results-list">
+                            <!-- Populated by JS -->
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Show Details Card & Episode List -->
+                <section class="panel show-panel hidden" id="show-panel">
+                    <div class="panel-header">
+                        <div style="display: flex; align-items: center; gap: 10px;">
+                            <button class="btn btn-outline btn-xs hidden" id="btn-back-to-results" title="Back to Search Results">
+                                <i class="fa-solid fa-arrow-left"></i> Results
+                            </button>
+                            <h2 class="panel-title" id="show-panel-title"><i class="fa-solid fa-film"></i> SHOW DETAILS</h2>
+                        </div>
+                    </div>
+                    <div class="panel-content show-layout">
+                        <!-- Left: Cover Art & Description -->
+                        <div class="show-meta">
+                            <img id="show-cover" alt="Cover Art" referrerpolicy="no-referrer" class="hidden" onerror="if(!this.dataset.proxied && this.src && !this.src.includes('127.0.0.1') && !this.src.includes('localhost')){this.dataset.proxied='true';this.src='/api/proxy_image?url='+encodeURIComponent(this.src);}else{this.style.display='none';}">
+                            <div class="show-text">
+                                <h3 id="show-title">Drama Title</h3>
+                                <span class="badge" id="show-badge">Subdomain</span>
+                                <p id="show-description">Description of the show goes here...</p>
+                            </div>
+                        </div>
+
+                        <!-- Right: Episodes List -->
+                        <div class="episode-container">
+                            <div class="episode-actions">
+                                <div class="selection-buttons">
+                                    <button class="btn btn-outline btn-sm" id="btn-select-all">Select All</button>
+                                    <button class="btn btn-outline btn-sm" id="btn-select-none">Clear</button>
+                                </div>
+                                <button class="btn btn-success btn-sm" id="btn-download-selected">
+                                    <i class="fa-solid fa-download"></i> Download Selected
+                                </button>
+                            </div>
+                            <div class="episode-grid" id="episode-grid">
+                                <!-- Populated by JS -->
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            </div>
+
+            <!-- Right Panel: Download Queue & Log Console -->
+            <div class="panel-right">
+                <!-- Live Download Queue -->
+                <section class="panel queue-panel">
+                    <div class="panel-header">
+                        <h2 class="panel-title"><i class="fa-solid fa-clock-rotate-left"></i> ACTIVE DOWNLOADS</h2>
+                        <div class="queue-badges" style="display: flex; gap: 8px; align-items: center;">
+                            <span class="queue-counter queue-error-counter" id="queue-error-counter">0 Error</span>
+                            <span class="queue-counter" id="queue-counter">0 Active</span>
+                            <span class="queue-counter queue-done-counter" id="queue-done-counter" style="background: rgba(16, 185, 129, 0.12); color: var(--accent-green); border: 1px solid rgba(16, 185, 129, 0.25);">0 Done</span>
+                        </div>
+                    </div>
+                    <div class="queue-action-bar" style="display: flex; gap: 6px; padding: 12px 16px; border-bottom: 1px solid var(--border-color); flex-wrap: nowrap; background: rgba(0,0,0,0.15); overflow: hidden;">
+                        <button class="btn btn-warning" id="btn-retry-error" style="flex: 1; padding: 12px 4px; font-size: 14px; white-space: nowrap; justify-content: center; text-align: center;"><i class="fa-solid fa-rotate-right"></i> Retry</button>
+                        <button class="btn btn-success" id="btn-remove-complete" style="flex: 1.5; padding: 12px 4px; font-size: 14px; white-space: nowrap; justify-content: center; text-align: center;"><i class="fa-solid fa-check-double"></i> Remove Complete</button>
+                        <button class="btn btn-danger" id="btn-clear-all" style="flex: 1; padding: 12px 4px; font-size: 14px; white-space: nowrap; justify-content: center; text-align: center;"><i class="fa-solid fa-trash-can"></i> Clear All</button>
+                    </div>
+                    <div class="panel-content queue-list" id="active-queue-list">
+                        <div class="empty-state" id="queue-empty-state">
+                            <i class="fa-solid fa-download"></i>
+                            <p>No active downloads</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- Console Log Output -->
+                <section class="panel log-panel">
+                    <div class="panel-header">
+                        <h2 class="panel-title"><i class="fa-solid fa-terminal"></i> LOG CONSOLE</h2>
+                        <button class="btn btn-outline btn-xs" id="btn-clear-logs">Clear Logs</button>
+                    </div>
+                    <div class="panel-content log-console" id="log-console">
+                        <div class="log-line system">[System] Welcome to Download Short Film V18+. Ready for download.</div>
+                    </div>
+                </section>
+            </div>
+        </main>
+    </div>
+
+    <!-- UI Overlay for loading states -->
+    <div class="loading-overlay hidden" id="loading-overlay">
+        <div class="loader-spinner"></div>
+        <div class="loader-message" id="loading-message">Searching all subdomains...</div>
+    </div>
+
+    <!-- Cookies Modal -->
+    <div class="modal-overlay hidden" id="cookies-modal">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3><i class="fa-solid fa-cookie"></i> CLOUDFLARE COOKIES</h3>
+                <button class="btn-close" id="btn-close-cookies"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-tip">Some subdomains (like <strong>dramabox</strong>, <strong>reelshort</strong>, <strong>goodshort</strong>) are protected by Cloudflare. If search or parse fails with a 403 error:
+                <br>1. Open the subdomain in your browser (e.g. <a href="https://dramabox.dramafren.org" target="_blank" id="cookie-guide-link">dramabox.dramafren.org</a>).
+                <br>2. Solve the Turnstile check.
+                <br>3. Open DevTools (F12) -> Console -> type <code>document.cookie</code> and copy it.
+                <br>4. Paste it below, fill in your User-Agent if needed, and save.</p>
+
+                <div style="margin-bottom: 12px;">
+                    <button class="btn btn-outline btn-sm" id="btn-open-selected-sub" style="width: 100%;">
+                        <i class="fa-solid fa-arrow-up-right-from-square"></i> Open Selected Site in New Tab
+                    </button>
+                </div>
+                
+                <div class="form-group">
+                    <label for="cookie-subdomain">Subdomain</label>
+                    <select id="cookie-subdomain">
+                        <option value="dramabox">dramabox (DramaBox)</option>
+                        <option value="goodshort">goodshort (GoodShort)</option>
+                        <option value="netshort">netshort (NetShort)</option>
+                        <option value="reelshort">reelshort (ReelShort)</option>
+                        <option value="dramawave">dramawave (DramaWave)</option>
+                        <option value="shortmax">shortmax (ShortMax)</option>
+                        <option value="shortwave">shortwave (ShortWave)</option>
+                        <option value="moboreels">moboreels (MoboReels)</option>
+                        <option value="reelfren">reelfren (ReelFren)</option>
+                        <option value="hongguo">hongguo (Hongguo / 红果短剧)</option>
+                        <option value="fanqie">fanqie (Fanqie / Changdu / 番茄短剧)</option>
+                    </select>
+                </div>
+                <div class="form-group">
+                    <label for="cookie-string">Cookie Value (document.cookie)</label>
+                    <textarea id="cookie-string" placeholder="cf_clearance=xxxxxx; ..."></textarea>
+                </div>
+                <div class="form-group">
+                    <label for="user-agent-string">User-Agent (Match your browser's UA)</label>
+                    <input type="text" id="user-agent-string" placeholder="Mozilla/5.0 ...">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <span id="cookie-save-status" style="color: var(--accent-green); font-size: 12px; margin-right: auto; align-self: center; font-weight: 500; transition: opacity 0.3s; opacity: 0;"></span>
+                <button class="btn btn-outline" id="btn-cancel-cookies">Cancel</button>
+                <button class="btn btn-primary" id="btn-save-cookies">Save Cookies</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Clear All Warning Modal -->
+    <div class="modal-overlay" id="clear-all-modal">
+        <div class="modal-content" style="max-width: 480px; text-align: center; border: 2px solid #ef4444; padding: 30px; border-radius: 16px; box-shadow: 0 10px 30px rgba(239, 68, 68, 0.2);">
+            <div style="color: #ef4444; font-size: 48px; margin-bottom: 16px;">
+                <i class="fa-solid fa-triangle-exclamation"></i>
+            </div>
+            <h3 style="margin-bottom: 12px;">Warning: Stop All Downloads</h3>
+            <p style="color: var(--text-secondary); font-size: 14px; margin-bottom: 24px;">
+                Are you sure you want to clear the entire queue? This will <b>permanently stop all active downloading processes</b>.
+            </p>
+            <div style="display: flex; gap: 12px; justify-content: center;">
+                <button class="btn btn-outline" id="btn-cancel-clear">Cancel</button>
+                <button class="btn btn-danger" id="btn-confirm-clear">Yes, Stop & Clear All</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Settings Modal -->
+    <div class="modal-overlay" id="settingsModal">
+        <div class="modal-card">
+            <div class="modal-header">
+                <h3><i class="fa-solid fa-brain" style="color: #c084fc;"></i> AI PIPELINE SETTINGS</h3>
+                <button class="btn-close" id="closeSettingsBtn"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-tip">Configure your API keys and network proxy settings.</p>
+
+                <div class="form-group">
+                    <label for="geminiKey">Gemini API Key (Translation)</label>
+                    <input type="password" id="geminiKey" placeholder="AIzaSy..." style="width: 100%;">
+                    <p style="font-size: 12px; color: #a0a0b0; margin-top: 4px;">Required to translate titles and generate descriptions in Khmer.</p>
+                </div>
+
+                <div class="form-group">
+                    <label>Network Settings (Proxy)</label>
+                    <div class="setting-item" style="display: flex; align-items: center; margin-top: 8px; margin-bottom: 12px; gap: 12px;">
+                        <label class="toggle-switch">
+                            <input type="checkbox" id="enable-proxy">
+                            <span class="slider round"></span>
+                        </label>
+                        <span class="setting-label" style="font-size: 0.95rem;">Enable VPN / Proxy</span>
+                    </div>
+                    <div class="input-group proxy-group" id="proxy-input-group" style="display: none;">
+                        <input type="text" id="proxy-url" placeholder="e.g. http://127.0.0.1:10809" autocomplete="off" style="width: 100%;">
+                        <button class="btn btn-secondary" id="btn-save-proxy" title="Save Proxy">
+                            <i class="fa-solid fa-save"></i>
+                        </button>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-primary" id="saveSettingsBtn"><i class="fa-solid fa-save"></i> Save Settings</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Toast Notification -->
+    <script src="/static/app.js?v=43"></script>
+<!-- Domain Modal -->
+    <div id="domainModal" class="modal-overlay">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h3><i class="fa-solid fa-globe"></i> Supported Websites</h3>
+                <button id="closeModalBtn" class="close-btn">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="domain-grid">
+                        <a href="https://flickreels.net" target="_blank" class="domain-card">
+                            <img src="/static/icons/flickreels.png" class="domain-logo" alt="FlickReels" onerror="this.src='https://flickreels.net/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">FlickReels</span>
+                                <span class="domain-url">flickreels.net</span>
+                            </div>
+                        </a>
+                        <a href="https://www.dramaboxapp.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=dramaboxapp.com&sz=64" class="domain-logo" alt="DramaBox" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">DramaBox</span>
+                                <span class="domain-url">dramaboxapp.com</span>
+                            </div>
+                        </a>
+                        <a href="https://goodshort.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=goodshort.com&sz=64" class="domain-logo" alt="GoodShort" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">GoodShort</span>
+                                <span class="domain-url">goodshort</span>
+                            </div>
+                        </a>
+                        <a href="https://netshort.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=netshort.com&sz=64" class="domain-logo" alt="NetShort" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">NetShort</span>
+                                <span class="domain-url">netshort</span>
+                            </div>
+                        </a>
+                        <a href="https://reelshort.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=reelshort.com&sz=64" class="domain-logo" alt="ReelShort" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">ReelShort</span>
+                                <span class="domain-url">reelshort</span>
+                            </div>
+                        </a>
+                        <a href="https://m.mydramawave.com/" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=mydramawave.com&sz=64" class="domain-logo" alt="DramaWave" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">DramaWave</span>
+                                <span class="domain-url">m.mydramawave.com</span>
+                            </div>
+                        </a>
+                        <a href="https://www.stardusttv.net/" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=stardusttv.net&sz=64" class="domain-logo" alt="StardustTV" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">StardustTV</span>
+                                <span class="domain-url">stardusttv.net</span>
+                            </div>
+                        </a>
+                        <a href="https://www.flextv.cc" target="_blank" class="domain-card">
+                            <img src="/static/icons/flextv.png" class="domain-logo" alt="FlexTV" onerror="this.src='https://www.flextv.cc/apple-touch-icon.png'">
+                            <div class="domain-info">
+                                <span class="domain-name">FlexTV</span>
+                                <span class="domain-url">flextv.cc</span>
+                            </div>
+                        </a>
+                        <a href="https://starshort.tv/home" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=starshort.tv&sz=64" class="domain-logo" alt="StarShort" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">StarShort</span>
+                                <span class="domain-url">starshort</span>
+                            </div>
+                        </a>
+                        <a href="https://dramabite.media/" target="_blank" class="domain-card">
+                            <img src="/static/icons/dramabite.png" class="domain-logo" alt="DramaBite" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">DramaBite</span>
+                                <span class="domain-url">dramabite.media</span>
+                            </div>
+                        </a>
+                        <a href="https://dramapops.co/" target="_blank" class="domain-card">
+                            <img src="/static/icons/dramapops.png" class="domain-logo" alt="DramaPops" onerror="this.src='https://dramapops.co/apple-touch-icon.png'">
+                            <div class="domain-info">
+                                <span class="domain-name">DramaPops</span>
+                                <span class="domain-url">dramapops.co</span>
+                            </div>
+                        </a>
+                        <a href="https://microdrama.dramafren.org/" target="_blank" class="domain-card">
+                            <img src="/static/icons/microdrama.png" class="domain-logo" alt="MicroDrama" onerror="this.src='https://microdrama.com/apple-icon.png'">
+                            <div class="domain-info">
+                                <span class="domain-name">MicroDrama</span>
+                                <span class="domain-url">microdrama</span>
+                            </div>
+                        </a>
+                        <a href="https://shortwave.dramafren.org/" target="_blank" class="domain-card">
+                            <img src="/static/icons/shortwave.png" class="domain-logo" alt="ShortWave" onerror="this.src='https://shortswave.com/images/webclip.png'">
+                            <div class="domain-info">
+                                <span class="domain-name">ShortWave</span>
+                                <span class="domain-url">shortwave</span>
+                            </div>
+                        </a>
+                        <a href="https://moboreels.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=moboreels.com&sz=64" class="domain-logo" alt="MoboReels" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">MoboReels</span>
+                                <span class="domain-url">moboreels</span>
+                            </div>
+                        </a>
+                        <a href="https://dramanova.tv/" target="_blank" class="domain-card">
+                            <img src="/static/icons/dramanova.png" class="domain-logo" alt="DramaNova" onerror="this.src='https://dramanova.tv/wp-content/plugins/dramanova-core/assets/images/brand/dramanova-logo.png'">
+                            <div class="domain-info">
+                                <span class="domain-name">DramaNova</span>
+                                <span class="domain-url">dramanova.tv</span>
+                            </div>
+                        </a>
+
+                        <a href="https://changdunovel.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=changdunovel.com&sz=64" class="domain-logo" alt="Changdu Novel" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">Changdu (畅读短剧)</span>
+                                <span class="domain-url">changdunovel.com</span>
+                            </div>
+                        </a>
+                        <a href="https://hongguoduanju.com" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=hongguoduanju.com&sz=64" class="domain-logo" alt="Hongguo" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">Hongguo (红果短剧)</span>
+                                <span class="domain-url">hongguoduanju.com</span>
+                            </div>
+                        </a>
+                        <a href="https://v.qq.com/channel/mini_series" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=v.qq.com&sz=64" class="domain-logo" alt="Tencent Video" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">Tencent Video (微短剧)</span>
+                                <span class="domain-url">v.qq.com/channel/mini_series</span>
+                            </div>
+                        </a>
+                        <a href="https://www.shorttv.live" target="_blank" class="domain-card">
+                            <img src="https://www.google.com/s2/favicons?domain=shorttv.live&sz=64" class="domain-logo" alt="ShortTV" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">ShortTV</span>
+                                <span class="domain-url">shorttv.live</span>
+                            </div>
+                        </a>
+                        <a href="https://vibeshort.org" target="_blank" class="domain-card">
+                            <img src="/static/icons/vibeshort.svg" class="domain-logo" alt="VibeShort" onerror="this.src='https://vibeshort.org/favicon.svg'">
+                            <div class="domain-info">
+                                <span class="domain-name">VibeShort</span>
+                                <span class="domain-url">vibeshort.org</span>
+                            </div>
+                        </a>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Modal Logic
+        const btnOpenModal = document.getElementById('btn-open-domains');
+        const modal = document.getElementById('domainModal');
+        const btnCloseModal = document.getElementById('closeModalBtn');
+
+        btnOpenModal.addEventListener('click', () => {
+            modal.classList.add('active');
+        });
+
+        btnCloseModal.addEventListener('click', () => {
+            modal.classList.remove('active');
+        });
+
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) {
+                modal.classList.remove('active');
+            }
+        });
+    </script>
+
+
+    <script>
+        const autoShutdownToggle = document.getElementById('toggle-auto-shutdown');
+        const autoShutdownWrapper = document.getElementById('auto-shutdown-wrapper');
+
+        function updateAutoShutdownUI(checked) {
+            if (autoShutdownToggle) autoShutdownToggle.checked = checked;
+            if (autoShutdownWrapper) {
+                autoShutdownWrapper.classList.toggle('active', checked);
+            }
+        }
+
+        if (autoShutdownToggle) {
+            fetch('/api/auto_shutdown')
+                .then(res => res.json())
+                .then(data => {
+                    if (data && typeof data.enabled === 'boolean') {
+                        updateAutoShutdownUI(data.enabled);
+                    }
+                })
+                .catch(() => {});
+
+            autoShutdownToggle.addEventListener('change', function(e) {
+                const isChecked = e.target.checked;
+                updateAutoShutdownUI(isChecked);
+
+                fetch('/api/auto_shutdown', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ enabled: isChecked })
+                }).then(res => res.json()).then(data => {
+                    if (data && data.enabled) {
+                        alert('កុំព្យូទ័រនឹងបិទ (Shutdown) ដោយស្វ័យប្រវត្តិ នៅពេលដោនឡូតចប់ទាំងអស់។');
+                    }
+                }).catch(err => {
+                    console.error('Failed to update auto shutdown state:', err);
+                    updateAutoShutdownUI(!isChecked);
+                });
+            });
+        }
+
+        function shutdownApp() {
+            if (confirm('តើលោកអ្នកពិតជាចង់បិទកម្មវិធីទាំងស្រុងមែនទេ? (វានឹងបិទ Background Process ទាំងអស់)')) {
+                fetch('/api/shutdown', { method: 'POST' })
+                    .then(() => {
+                        window.close();
+                        document.body.innerHTML = '<h1 style="color:white;text-align:center;margin-top:20%">កម្មវិធីត្រូវបានបិទដោយជោគជ័យ។ លោកអ្នកអាចបិទផ្ទាំង (Tab) នេះបាន។</h1>';
+                    })
+                    .catch(err => {
+                        window.close();
+                    });
+            }
+        }
+    </script>
+
+
+    
+    <!-- SYSTEM UPDATE MODAL -->
+    <div class="modal-overlay" id="updateModal">
+        <div class="modal-card" style="max-width: 560px; width: 92%;">
+            <div class="modal-header">
+                <h3><i class="fa-solid fa-cloud-arrow-up" style="color: #34d399;"></i> SYSTEM UPDATE (អាប់ដេតកម្មវិធី)</h3>
+                <button class="btn-close" id="closeUpdateBtn"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="modal-body">
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 16px;">
+                    <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 12px 14px;">
+                        <div style="font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px;">Current Version</div>
+                        <div id="update-current-ver" style="font-size: 18px; font-weight: 700; color: #38bdf8; margin-top: 4px; font-family: 'JetBrains Mono', monospace;">v18.2.0</div>
+                        <div id="update-ytdlp-ver" style="font-size: 11px; color: #64748b; margin-top: 2px;">yt-dlp: checking...</div>
+                    </div>
+                    <div style="background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 10px; padding: 12px 14px;">
+                        <div style="font-size: 11px; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.5px;">Latest Available</div>
+                        <div id="update-latest-ver" style="font-size: 18px; font-weight: 700; color: #34d399; margin-top: 4px; font-family: 'JetBrains Mono', monospace;">v18.2.0</div>
+                        <div id="update-last-time" style="font-size: 11px; color: #64748b; margin-top: 2px;">Ready to check</div>
+                    </div>
+                </div>
+
+                <div id="update-status-banner" style="padding: 12px 14px; border-radius: 10px; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.25); color: #e2e8f0; font-size: 13.5px; margin-bottom: 14px; line-height: 1.5;">
+                    <i class="fa-solid fa-circle-info" style="color: #38bdf8;"></i> Click <b>Check Now</b> to check for new versions, or click <b>Update Now</b> to upgrade your PC's local extractor engine &amp; patches directly.
+                </div>
+
+                <div id="update-changelog-box" style="display: none; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; padding: 10px 12px; margin-bottom: 14px; max-height: 120px; overflow-y: auto; font-size: 12.5px; color: #cbd5e1; white-space: pre-wrap;"></div>
+
+                <div id="update-progress-wrap" style="display: none; margin-bottom: 16px;">
+                    <div style="display: flex; justify-content: space-between; font-size: 12px; color: #94a3b8; margin-bottom: 6px;">
+                        <span id="update-progress-msg">Updating...</span>
+                        <span id="update-progress-pct">0%</span>
+                    </div>
+                    <div class="progress-bar-container" style="height: 8px; border-radius: 4px; background: rgba(255,255,255,0.08); overflow: hidden;">
+                        <div id="update-progress-bar" class="progress-bar" style="width: 0%; height: 100%; background: linear-gradient(90deg, #10b981, #38bdf8); transition: width 0.3s ease;"></div>
+                    </div>
+                </div>
+
+                <details style="margin-top: 8px; background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; padding: 8px 12px;">
+                    <summary style="cursor: pointer; font-size: 12.5px; color: #94a3b8; font-weight: 500; user-select: none;">
+                        <i class="fa-solid fa-gear"></i> Update Source URL (GitHub / Manifest / Direct ZIP)
+                    </summary>
+                    <div style="margin-top: 10px;">
+                        <input type="text" id="update-manifest-url" placeholder="https://raw.githubusercontent.com/.../version.json or .zip URL" style="width: 100%; font-size: 12.5px; padding: 8px 10px; border-radius: 6px; background: rgba(0,0,0,0.4); border: 1px solid rgba(255,255,255,0.12); color: #f8fafc;">
+                        <p style="font-size: 11px; color: #64748b; margin-top: 4px; margin-bottom: 0;">Paste your GitHub repository URL, raw <code>version.json</code> link, or direct <code>.zip</code> release link so users can pull updates anytime.</p>
+                    </div>
+                </details>
+            </div>
+            <div class="modal-footer" style="display: flex; gap: 10px; justify-content: flex-end;">
+                <button class="btn btn-outline" id="btn-run-check-update">
+                    <i class="fa-solid fa-rotate"></i> Check Now
+                </button>
+                <button class="btn btn-primary" id="btn-apply-update" style="background: linear-gradient(135deg, #10b981, #059669); border: none;">
+                    <i class="fa-solid fa-download"></i> Update Now
+                </button>
+                <button class="btn btn-warning" id="btn-restart-after-update" style="display: none;">
+                    <i class="fa-solid fa-power-off"></i> Restart App
+                </button>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>

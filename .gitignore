@@ -16,4 +16,8 @@ novelquick_page.html
 bank_qr.jpg
 bank_qr.png
 test_*.py
+Client_Quick_Patch_*.zip
+installer_setup.iss
+build_installer.bat
+*.exe
 

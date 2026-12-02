@@ -11,7 +11,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700;800&family=Kantumruy+Pro:ital,wght@0,300;0,400;0,500;0,600;0,700;1,400&family=Battambang:wght@400;700;900&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
     <!-- FontAwesome for Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="/static/style.css?v=4.0">
+    <link rel="stylesheet" href="/static/style.css?v=4.3">
     <style>
         /* Header Status Group & Auto Shutdown Switch */
         .header-status-group {
@@ -218,7 +218,11 @@
                             <img id="show-cover" alt="Cover Art" referrerpolicy="no-referrer" class="hidden" onerror="if(!this.dataset.proxied && this.src && !this.src.includes('127.0.0.1') && !this.src.includes('localhost')){this.dataset.proxied='true';this.src='/api/proxy_image?url='+encodeURIComponent(this.src);}else{this.style.display='none';}">
                             <div class="show-text">
                                 <h3 id="show-title">Drama Title</h3>
-                                <span class="badge" id="show-badge">Subdomain</span>
+                                <div id="show-badges-row" style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
+                                    <span class="badge" id="show-badge">Subdomain</span>
+                                    <span class="badge badge-tier-free hidden" id="show-free-badge"></span>
+                                    <span class="badge badge-tier-premium hidden" id="show-premium-badge"></span>
+                                </div>
                                 <p id="show-description">Description of the show goes here...</p>
                             </div>
                         </div>
@@ -321,6 +325,7 @@
                         <option value="reelfren">reelfren (ReelFren)</option>
                         <option value="hongguo">hongguo (Hongguo / 红果短剧)</option>
                         <option value="fanqie">fanqie (Fanqie / Changdu / 番茄短剧)</option>
+                        <option value="toonspace">toonspace (Toon.Space)</option>
                     </select>
                 </div>
                 <div class="form-group">
@@ -397,7 +402,7 @@
     </div>
 
     <!-- Toast Notification -->
-    <script src="/static/app.js?v=43"></script>
+    <script src="/static/app.js?v=49"></script>
 <!-- Domain Modal -->
     <div id="domainModal" class="modal-overlay">
         <div class="modal-content">
@@ -546,6 +551,13 @@
                             <div class="domain-info">
                                 <span class="domain-name">VibeShort</span>
                                 <span class="domain-url">vibeshort.org</span>
+                            </div>
+                        </a>
+                        <a href="https://toon.space/" target="_blank" class="domain-card" title="API: master.toonspace.io | CDN: toonspace-static.fra1.cdn.digitaloceanspaces.com">
+                            <img src="https://www.google.com/s2/favicons?domain=toon.space&sz=64" class="domain-logo" alt="Toon.Space" onerror="this.src='/static/favicon.ico'">
+                            <div class="domain-info">
+                                <span class="domain-name">Toon.Space</span>
+                                <span class="domain-url">toon.space</span>
                             </div>
                         </a>
                 </div>

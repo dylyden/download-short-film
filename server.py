@@ -431,26 +431,60 @@ def rebuild_local_app_zip():
     if not os.path.exists(zip_path):
         return
     tmp_pyc = os.path.join(BASE_DIR, "_server_compiled_tmp.pyc")
+    tmp_ts_pyc = os.path.join(BASE_DIR, "_ts_provider_compiled_tmp.pyc")
+    tmp_meta_pyc = os.path.join(BASE_DIR, "_meta_ads_provider_compiled_tmp.pyc")
+    tmp_hg5_pyc = os.path.join(BASE_DIR, "_hongguo_v5_provider_compiled_tmp.pyc")
     try:
         py_compile.compile(os.path.join(BASE_DIR, "server.py"), cfile=tmp_pyc, doraise=True)
+        ts_src = os.path.join(BASE_DIR, "toonspace_provider.py")
+        has_ts = os.path.exists(ts_src)
+        if has_ts:
+            py_compile.compile(ts_src, cfile=tmp_ts_pyc, doraise=True)
+        meta_src = os.path.join(BASE_DIR, "meta_ads_provider.py")
+        has_meta = os.path.exists(meta_src)
+        if has_meta:
+            py_compile.compile(meta_src, cfile=tmp_meta_pyc, doraise=True)
+        hg5_src = os.path.join(BASE_DIR, "hongguo_v5_provider.py")
+        has_hg5 = os.path.exists(hg5_src)
+        if has_hg5:
+            py_compile.compile(hg5_src, cfile=tmp_hg5_pyc, doraise=True)
         with zipfile.ZipFile(zip_path, 'r') as zin:
-            items = [(item, zin.read(item.filename)) for item in zin.infolist() if item.filename not in ('server.pyc', 'license_manager.pyc')]
+            items = [(item, zin.read(item.filename)) for item in zin.infolist() if item.filename not in ('server.pyc', 'toonspace_provider.pyc', 'meta_ads_provider.pyc', 'hongguo_v5_provider.pyc', 'license_manager.pyc')]
         with open(tmp_pyc, 'rb') as pf:
             server_pyc_bytes = pf.read()
+        ts_pyc_bytes = None
+        if has_ts and os.path.exists(tmp_ts_pyc):
+            with open(tmp_ts_pyc, 'rb') as tf:
+                ts_pyc_bytes = tf.read()
+        meta_pyc_bytes = None
+        if has_meta and os.path.exists(tmp_meta_pyc):
+            with open(tmp_meta_pyc, 'rb') as mf:
+                meta_pyc_bytes = mf.read()
+        hg5_pyc_bytes = None
+        if has_hg5 and os.path.exists(tmp_hg5_pyc):
+            with open(tmp_hg5_pyc, 'rb') as hf:
+                hg5_pyc_bytes = hf.read()
         with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zout:
             for item, data in items:
                 zout.writestr(item, data)
             zout.writestr('server.pyc', server_pyc_bytes)
+            if ts_pyc_bytes is not None:
+                zout.writestr('toonspace_provider.pyc', ts_pyc_bytes)
+            if meta_pyc_bytes is not None:
+                zout.writestr('meta_ads_provider.pyc', meta_pyc_bytes)
+            if hg5_pyc_bytes is not None:
+                zout.writestr('hongguo_v5_provider.pyc', hg5_pyc_bytes)
         if hasattr(zipimport, '_zip_directory_cache'):
             zipimport._zip_directory_cache.clear()
     except Exception as e:
         print(f"Warning: app.zip sync failed: {e}")
     finally:
-        if os.path.exists(tmp_pyc):
-            try:
-                os.remove(tmp_pyc)
-            except Exception:
-                pass
+        for p in (tmp_pyc, tmp_ts_pyc, tmp_meta_pyc, tmp_hg5_pyc):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
 class UpdateCheckRequest(BaseModel):
     manifest_url: Optional[str] = None
@@ -770,8 +804,85 @@ SUBDOMAINS = [
     "flickreels", "dramabox", "goodshort", "netshort", "reelshort",
     "dramawave", "shortmax", "stardusttv", "flextv",
     "starshort", "dramabite", "dramapops",
-    "microdrama", "shortwave", "moboreels", "reelfren", "dramanova", "fanqie", "qqvideo", "vibeshort", "hongguo"
+    "microdrama", "shortwave", "moboreels", "reelfren", "dramanova", "fanqie", "qqvideo", "vibeshort", "hongguo", "dramaora", "toonspace"
 ]
+
+# Associated Toon.Space Security Audit Scope Infrastructure Hosts (v0.9.90 - master)
+TOONSPACE_SCOPE_CONFIG = {
+    "primary_target": "https://toon.space/",
+    "api_host": "https://master.toonspace.io",
+    "cdn_edge_host": "https://toonspace-static.fra1.cdn.digitaloceanspaces.com",
+    "storage_origin_host": "https://toonspace-static.fra1.digitaloceanspaces.com",
+}
+
+from toonspace_provider import (
+    ToonSpaceProvider,
+    ToonSpaceError,
+    ToonSpaceURLValidationError,
+    ToonSpaceAPIError,
+    ToonSpaceDownloadError,
+    build_media_download_headers,
+    classify_http_download_failure,
+    extract_toonspace_auth_headers,
+)
+from meta_ads_provider import MetaAdsProvider
+from hongguo_v5_provider import HongguoV5Client, fetch_full_series_detail
+
+TOONSPACE_PROVIDER = ToonSpaceProvider.from_env(
+    http_get=lambda url, headers=None, timeout=20: get_shared_session().get(url, headers=headers, timeout=timeout)
+)
+
+
+def _cookie_looks_like_toonspace_session(cookie_str: str) -> bool:
+    lower = (cookie_str or "").lower()
+    if any(tok in lower for tok in ("_ts_token", "toonspace", "bearer ", '"jwt"', '"token"')):
+        return True
+    parsed = extract_toonspace_auth_headers({"Cookie": cookie_str})
+    return bool(parsed.get("Authorization"))
+
+
+def build_toonspace_auth_headers(request_headers=None, *, from_http_request: bool = False) -> dict:
+    incoming = dict(request_headers or {})
+    explicit_auth = ""
+    explicit_session = ""
+    explicit_ua = ""
+    incoming_cookie = ""
+
+    for raw_k, raw_v in incoming.items():
+        if not isinstance(raw_k, str) or raw_v is None:
+            continue
+        k_low = raw_k.strip().lower()
+        v_str = str(raw_v).strip()
+        if not v_str:
+            continue
+        if k_low in ("authorization", "x-toonspace-authorization"):
+            explicit_auth = v_str
+        elif k_low in ("x-toonspace-session", "x-toonspace-cookie"):
+            explicit_session = v_str
+        elif k_low == "cookie":
+            incoming_cookie = v_str
+        elif k_low == "x-toonspace-user-agent":
+            explicit_ua = v_str
+
+    configured_session = (SUBDOMAIN_COOKIES.get("toonspace") or "").strip()
+    configured_ua = (SUBDOMAIN_USER_AGENTS.get("toonspace") or "").strip()
+
+    seed: dict = {}
+    if explicit_auth:
+        seed["Authorization"] = explicit_auth
+    if explicit_session:
+        seed["X-ToonSpace-Session"] = explicit_session
+    elif configured_session:
+        seed["X-ToonSpace-Session"] = configured_session
+    elif incoming_cookie and (not from_http_request or _cookie_looks_like_toonspace_session(incoming_cookie)):
+        seed["Cookie"] = incoming_cookie
+
+    if explicit_ua or configured_ua:
+        seed["X-ToonSpace-User-Agent"] = explicit_ua or configured_ua
+
+    return extract_toonspace_auth_headers(seed)
+META_ADS_PROVIDER = MetaAdsProvider(BASE_DIR, assign_job_fn=assign_subprocess_to_job)
+HONGGUO_V5_CLIENT = HongguoV5Client(BASE_DIR)
 
 # ==============================================================================
 # FANQIE / DOUYIN ISOLATED EXTRACTOR MODULE (Domain Isolation Enforced)
@@ -2052,67 +2163,96 @@ def fetch_hongguo_item_data(target_url: str):
     if detail_url in HONGGUO_ITEM_CACHE:
         return HONGGUO_ITEM_CACHE[detail_url]
 
+    title = ""
+    cover = ""
+    desc = ""
+    episodes = []
+
+    # 1. Primary: Signed App video_detail/v1 API (returns ALL episodes + numeric vids, bypassing web 5-EP cap)
+    if series_id and str(series_id).isdigit():
+        v_data = fetch_full_series_detail(str(series_id), generate_bytedance_signatures, get_shared_session())
+        if v_data and v_data.get("video_list"):
+            title = v_data.get("series_title") or v_data.get("title") or ""
+            cover = v_data.get("series_cover") or v_data.get("cover") or ""
+            desc = v_data.get("series_intro") or v_data.get("description") or ""
+            raw_vlist = list(v_data.get("video_list") or [])
+            raw_vlist.sort(key=lambda item: int(item.get("vid_index") or item.get("episode_index") or 0) if str(item.get("vid_index") or item.get("episode_index") or "").isdigit() else 0)
+            for idx, item in enumerate(raw_vlist, start=1):
+                vid_val = str(item.get("vid") or "").strip()
+                if not vid_val:
+                    continue
+                ep_num = int(item.get("vid_index")) if str(item.get("vid_index") or "").isdigit() and int(item.get("vid_index")) > 0 else idx
+                episodes.append({
+                    "ep": ep_num,
+                    "url": vid_val,
+                    "vid": vid_val,
+                    "title": f"Episode {ep_num}",
+                    "thumbnail": item.get("episode_cover") or item.get("cover") or cover,
+                    "duration": item.get("duration"),
+                    "is_locked": False,
+                })
+            episodes.sort(key=lambda x: x["ep"])
+
+    # 2. Enrich metadata or fallback to web SSR if mobile detail was unreachable
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Referer": "https://hongguoduanju.com/"
     }
-    
     try:
-        res = requests.get(detail_url, headers=headers, timeout=10)
-        res.raise_for_status()
-        
-        start = res.text.find('_ROUTER_DATA = ')
-        if start == -1:
-            raise Exception("Cannot find _ROUTER_DATA in HTML")
-        
-        s = res.text[start + 15:]
-        dec = json.JSONDecoder()
-        json_data, _ = dec.raw_decode(s)
-            
-        dp = json_data.get('loaderData', {}).get('detail_page', {})
-        sd = dp.get('seriesDetail', {})
-        
-        if not sd:
-            raise Exception("Cannot find seriesDetail in _ROUTER_DATA")
-            
-        title = sd.get('series_name', f"Hongguo_{series_id}")
-        cover = sd.get('cover_url') or sd.get('series_cover', '')
-        desc = sd.get('description') or sd.get('series_intro', '')
-        vid_list = sd.get('vid_list', [])
-        
-        free_cnt = sd.get('accessible_episode_cnt', len(vid_list))
-        
-        episodes = []
-        for i, vid in enumerate(vid_list):
-            ep_num = i + 1
-            is_locked = ep_num > free_cnt
-            episodes.append({
-                "ep": ep_num,
-                "url": vid,
-                "title": f"Episode {ep_num}",
-                "thumbnail": cover,
-                "is_locked": is_locked
-            })
-            
-        result = {
-            "title": title,
-            "description": desc,
-            "cover": cover,
-            "episodes": episodes,
-            "subdomain": "hongguo",
-            "provider": "hongguo",
-            "final_url": detail_url
-        }
-        HONGGUO_ITEM_CACHE[clean_url] = result
-        HONGGUO_ITEM_CACHE[detail_url] = result
-        HONGGUO_ITEM_CACHE[target_url] = result
-        if series_id:
-            HONGGUO_ITEM_CACHE[str(series_id)] = result
-        return result
-        
+        if not title or not desc or not cover or not episodes:
+            res = requests.get(detail_url, headers=headers, timeout=10)
+            res.raise_for_status()
+            start = res.text.find('_ROUTER_DATA = ')
+            if start != -1:
+                s = res.text[start + 15:]
+                dec = json.JSONDecoder()
+                json_data, _ = dec.raw_decode(s)
+                dp = json_data.get('loaderData', {}).get('detail_page', {})
+                sd = dp.get('seriesDetail', {})
+                if sd:
+                    if not title:
+                        title = sd.get('series_name', f"Hongguo_{series_id}")
+                    if not cover:
+                        cover = sd.get('cover_url') or sd.get('series_cover', '')
+                    if not desc:
+                        desc = sd.get('description') or sd.get('series_intro', '')
+                    if not episodes:
+                        vid_list = sd.get('vid_list', [])
+                        free_cnt = sd.get('accessible_episode_cnt', len(vid_list))
+                        for i, vid in enumerate(vid_list):
+                            ep_num = i + 1
+                            episodes.append({
+                                "ep": ep_num,
+                                "url": vid,
+                                "title": f"Episode {ep_num}",
+                                "thumbnail": cover,
+                                "is_locked": ep_num > free_cnt,
+                            })
     except Exception as e:
-        print(f"Error in fetch_hongguo_item_data: {e}")
+        if not episodes:
+            print(f"Error in fetch_hongguo_item_data: {e}")
+            return None
+
+    if not episodes:
         return None
+
+    result = {
+        "id": str(series_id),
+        "title": title or f"Hongguo_{series_id}",
+        "description": desc,
+        "cover": cover,
+        "episodes": episodes,
+        "episodes_count": len(episodes),
+        "subdomain": "hongguo",
+        "provider": "hongguo",
+        "final_url": detail_url
+    }
+    HONGGUO_ITEM_CACHE[clean_url] = result
+    HONGGUO_ITEM_CACHE[detail_url] = result
+    HONGGUO_ITEM_CACHE[target_url] = result
+    if series_id:
+        HONGGUO_ITEM_CACHE[str(series_id)] = result
+    return result
 
 ENCRYPT_INFO = {}
 
@@ -2198,95 +2338,38 @@ def ensure_hongguo_signer_running():
 
 def call_hongguo_mobile_api(series_id: str, vid: str) -> str:
     """
-    Calls Hongguo mobile video_model/v1 API with signed headers
-    to obtain high-definition uncut streams.
+    Calls Hongguo V5 multi_video_model/preload/v1 API with pure-Python V5 Medusa/Helios
+    signatures and anonymous device registration to obtain full-length 1080p streams.
     """
-    import base64
-    import json
-    import requests as std_requests
+    vid_str = str(vid or "").strip()
+    if vid_str and not vid_str.isdigit() and series_id and str(series_id).isdigit():
+        # Map legacy v1_ token or index to numeric vid via full series detail
+        item = HONGGUO_ITEM_CACHE.get(str(series_id)) or fetch_hongguo_item_data(f"https://hongguoduanju.com/detail?series_id={series_id}")
+        if item and item.get("episodes"):
+            for ep_obj in item["episodes"]:
+                cand = str(ep_obj.get("vid") or ep_obj.get("url") or "")
+                if cand.isdigit() and ep_obj.get("url") == vid_str:
+                    vid_str = cand
+                    break
 
-    AID = 8662
-    params = (
-        f"aid={AID}"
-        f"&video_series_id={series_id}"
-        f"&video_id={vid}"
-        f"&vid={vid}"
-        f"&device_id=7269718763266737669"
-        f"&device_platform=android"
-        f"&os_version=13"
-        f"&device_type=SM-G991B"
-        f"&device_brand=Samsung"
-        f"&language=en"
-        f"&os_api=33"
-        f"&channel=googleplay"
-        f"&version_code=730732"
-        f"&version_name=7.3.7.32"
-        f"&app_name=fqnovel_hongguo"
-    )
+    if vid_str.isdigit():
+        try:
+            track = HONGGUO_V5_CLIENT.resolve_stream(vid_str, session=get_shared_session())
+            if track and track.get("main_url"):
+                main_url = track["main_url"]
+                ENCRYPT_INFO[main_url] = {
+                    "is_mobile": True,
+                    "spade_a": track.get("spade_a", ""),
+                    "kid": track.get("kid", ""),
+                    "definition": track.get("definition", ""),
+                    "codec_type": track.get("codec_type", ""),
+                    "size": track.get("size", 0),
+                }
+                print(f"[Hongguo V5] Chosen {track.get('definition')} ({track.get('codec_type')}) for vid {vid_str}")
+                return main_url
+        except Exception as exc:
+            print(f"[Hongguo V5] V5 preload lookup error for {series_id}/{vid_str}: {exc}")
 
-    try:
-        sigs = generate_bytedance_signatures(params, int(AID))
-        if sigs:
-            api_url = f"https://api5-normal-sinfonlinea.fqnovel.com/novel/player/video_model/v1/?{params}"
-            api_headers = {
-                "User-Agent": "com.hongguo.novel/7.3.7.32 (Linux; Android 13; SM-G991B)",
-                "Accept": "application/json",
-                "x-argus": sigs.get("x-argus", ""),
-                "x-gorgon": sigs.get("x-gorgon", ""),
-                "x-ladon": sigs.get("x-ladon", ""),
-                "x-khronos": sigs.get("x-khronos", ""),
-                "x-ss-req-ticket": sigs.get("x-ss-req-ticket", ""),
-                "x-tt-trace-id": sigs.get("x-tt-trace-id", ""),
-            }
-            api_resp = get_shared_session().get(api_url, headers=api_headers, timeout=12)
-            api_data = api_resp.json()
-            if "data" in api_data and "video_model" in api_data["data"]:
-                vmodel = json.loads(api_data["data"]["video_model"])
-                vl = vmodel.get("video_list")
-                if vl:
-                    items = vl.values() if isinstance(vl, dict) else vl
-                    def _track_score(tr):
-                        meta = tr.get("video_meta", {}) if isinstance(tr.get("video_meta"), dict) else {}
-                        defn = str(meta.get("definition", tr.get("definition", ""))).lower()
-                        codec = str(meta.get("codec_type", tr.get("codec_type", ""))).lower()
-                        score = 0
-                        if "1080" in defn: score += 1000
-                        elif "720" in defn: score += 700
-                        elif "540" in defn: score += 500
-                        elif "480" in defn: score += 400
-                        if "bytevc1" in codec: score += 50
-                        return score
-
-                    sorted_tracks = sorted(items, key=_track_score, reverse=True)
-                    for candidate in sorted_tracks:
-                        main_url = candidate.get("main_url", "")
-                        if main_url:
-                            if not main_url.startswith("http"):
-                                padded = main_url + '=' * ((4 - len(main_url) % 4) % 4)
-                                main_url = base64.b64decode(padded).decode()
-                            
-                            enc_info = candidate.get("encrypt_info")
-                            if isinstance(enc_info, str):
-                                try: enc_info = json.loads(enc_info)
-                                except: enc_info = {}
-                            elif not isinstance(enc_info, dict):
-                                enc_info = {}
-                            
-                            spade_a = candidate.get("spade_a") or enc_info.get("spade_a", "")
-                            kid = candidate.get("kid") or enc_info.get("kid", "")
-                            
-                            ENCRYPT_INFO[main_url] = {
-                                "is_mobile": True,
-                                "spade_a": spade_a,
-                                "kid": kid,
-                                "definition": candidate.get("definition", ""),
-                                "codec_type": candidate.get("codec_type", ""),
-                                "size": candidate.get("size", 0)
-                            }
-                            print(f"[Hongguo/Fanqie API] Chosen {candidate.get('definition')} ({candidate.get('codec_type')}) for vid {vid}")
-                            return main_url
-    except Exception as e:
-        print(f"Error calling mobile video_model API for {series_id}/{vid}: {e}")
     return ""
 
 def resolve_hongguo_episode_stream(series_id: str, vid: str) -> str:
@@ -2577,6 +2660,232 @@ def resolve_dramanova_stream_for_ep(show_id, ep_num, slug=None):
         return resolve_dramanova_stream(ep_id, show_id)
     return None
 
+# ==============================================================================
+# DRAMAORA ISOLATED EXTRACTOR MODULE
+# ==============================================================================
+
+DRAMAORA_KEY = "73a74wxa58179eef93"
+DRAMAORA_PID = 1329
+DRAMAORA_API_BASE = "https://vi.dramaora.tv/api/"
+DRAMAORA_ITEM_CACHE = {}
+DRAMAORA_STREAM_CACHE = {}
+
+def get_dramaora_auth(ticket="", data_param=""):
+    import hashlib
+    import json
+    import time
+    import requests
+    ts = str(int(time.time()))
+    sign = hashlib.md5((DRAMAORA_KEY + ts).encode()).hexdigest()
+    device_id = "fb8a2de311cd48a08691922fae364e2e"
+    device_sig = hashlib.md5((device_id + str(DRAMAORA_PID) + DRAMAORA_KEY).encode()).hexdigest()
+    payload = {
+        "device": device_sig,
+        "deviceId": device_id,
+        "pageParamStorage": json.dumps({"cid": 0, "data": data_param}),
+        "ticket": ticket,
+        "sign": sign,
+        "timestamp": ts,
+        "lang": "en-us",
+        "system_lang": "en-us",
+        "pid": DRAMAORA_PID
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
+        "Referer": "https://vi.dramaora.tv/"
+    }
+    try:
+        r = requests.post(f"{DRAMAORA_API_BASE}User/login", data=payload, headers=headers, timeout=12)
+        res = r.json()
+        if res.get("code") == 0:
+            d = res.get("data", {})
+            return d.get("token", ""), d.get("uid", 0)
+    except Exception as e:
+        print(f"[Dramaora] Auth error: {e}")
+    return "", 0
+
+def fetch_dramaora_item_data(target_url: str):
+    import hashlib
+    import json
+    import re
+    import time
+    import requests
+    from urllib.parse import urlparse, parse_qs
+
+    clean_url = target_url.strip()
+    if clean_url in DRAMAORA_ITEM_CACHE:
+        return DRAMAORA_ITEM_CACHE[clean_url]
+
+    parsed = urlparse(clean_url)
+    qs = parse_qs(parsed.query)
+
+    vid = qs.get("albumId", qs.get("vid", [""]))[0]
+    eid = qs.get("episodeId", qs.get("eid", [""]))[0]
+    data_param = qs.get("data", [""])[0]
+    ticket = qs.get("ticket", [""])[0]
+
+    if not vid:
+        m_vid = re.search(r'albumId=(\d+)', clean_url) or re.search(r'vid=(\d+)', clean_url)
+        if m_vid:
+            vid = m_vid.group(1)
+
+    if not eid:
+        m_eid = re.search(r'episodeId=(\d+)', clean_url) or re.search(r'eid=(\d+)', clean_url)
+        if m_eid:
+            eid = m_eid.group(1)
+
+    if not vid:
+        return None
+
+    token, uid = get_dramaora_auth(ticket, data_param)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
+        "Referer": clean_url
+    }
+
+    all_ep_items = []
+    video_info = {}
+    for page in range(1, 20):
+        ts = str(int(time.time()))
+        sign = hashlib.md5((DRAMAORA_KEY + ts).encode()).hexdigest()
+        params = {
+            "vid": str(vid),
+            "eid": str(eid) if eid else "",
+            "pagesize": 10,
+            "page": page,
+            "data": data_param,
+            "token": token,
+            "uid": uid,
+            "sign": sign,
+            "timestamp": ts,
+            "lang": "en-us",
+            "system_lang": "en-us",
+            "pid": DRAMAORA_PID
+        }
+        try:
+            r = requests.get(f"{DRAMAORA_API_BASE}Videocenter/getVideoDrama", params=params, headers=headers, timeout=12)
+            res = r.json()
+            if res.get("code") == 0:
+                if not video_info and res.get("videoInfo"):
+                    video_info = res["videoInfo"]
+                page_items = res.get("list", [])
+                if not page_items:
+                    break
+                all_ep_items.extend(page_items)
+            else:
+                break
+        except Exception as e:
+            print(f"[Dramaora] Failed fetching page {page} for vid {vid}: {e}")
+            break
+
+    title = video_info.get("vname", "Dramaora Series")
+    cover = video_info.get("verticpic", "")
+    intro = video_info.get("intro", "")
+
+    episodes = []
+    for idx, item in enumerate(all_ep_items, start=1):
+        ep_num = item.get("episodeorder", idx)
+        curr_eid = str(item.get("eid", ""))
+        episodes.append({
+            "ep": ep_num,
+            "title": f"Episode {ep_num}",
+            "url": clean_url,
+            "vid": curr_eid,
+            "eid": curr_eid,
+            "data_param": data_param,
+            "album_id": str(vid)
+        })
+
+    result = {
+        "id": str(vid),
+        "title": title,
+        "cover": cover,
+        "description": intro,
+        "episodes": episodes,
+        "data_param": data_param,
+        "token": token,
+        "uid": uid,
+        "final_url": clean_url
+    }
+    DRAMAORA_ITEM_CACHE[clean_url] = result
+    DRAMAORA_ITEM_CACHE[str(vid)] = result
+    return result
+
+def resolve_dramaora_episode_stream(drama_id: str, ep: int, target_url: str = None) -> str:
+    import hashlib
+    import time
+    import requests
+    cache_key = f"{drama_id}_{ep}"
+    if cache_key in DRAMAORA_STREAM_CACHE:
+        return DRAMAORA_STREAM_CACHE[cache_key]
+
+    item_data = DRAMAORA_ITEM_CACHE.get(str(drama_id))
+    if not item_data and target_url:
+        item_data = fetch_dramaora_item_data(target_url)
+
+    if not item_data:
+        return None
+
+    target_eid = None
+    data_param = item_data.get("data_param", "")
+    token = item_data.get("token", "")
+    uid = item_data.get("uid", 0)
+
+    for ep_obj in item_data.get("episodes", []):
+        if ep_obj.get("ep") == ep:
+            target_eid = ep_obj.get("eid")
+            break
+
+    if not target_eid and item_data.get("episodes"):
+        try:
+            target_eid = item_data["episodes"][ep - 1].get("eid")
+        except:
+            target_eid = None
+
+    if not target_eid:
+        return None
+
+    if not token:
+        token, uid = get_dramaora_auth("", data_param)
+
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15",
+        "Referer": "https://vi.dramaora.tv/"
+    }
+
+    ts = str(int(time.time()))
+    sign = hashlib.md5((DRAMAORA_KEY + ts).encode()).hexdigest()
+    params = {
+        "vid": str(drama_id),
+        "eid": str(target_eid),
+        "data": data_param,
+        "token": token,
+        "uid": uid,
+        "sign": sign,
+        "timestamp": ts,
+        "lang": "en-us",
+        "system_lang": "en-us",
+        "pid": DRAMAORA_PID
+    }
+
+    try:
+        r = requests.get(f"{DRAMAORA_API_BASE}Videocenter/getFreeVideoDrama", params=params, headers=headers, timeout=12)
+        res = r.json()
+        if res.get("code") == 0:
+            for seg in res.get("data", []):
+                seg_ep = seg.get("episodeorder")
+                stream_url = seg.get("highUrl") or seg.get("sdUrl") or seg.get("url")
+                if seg_ep and stream_url:
+                    DRAMAORA_STREAM_CACHE[f"{drama_id}_{seg_ep}"] = stream_url
+            if cache_key in DRAMAORA_STREAM_CACHE:
+                return DRAMAORA_STREAM_CACHE[cache_key]
+    except Exception as e:
+        print(f"[Dramaora] Failed resolving stream for {drama_id} EP {ep}: {e}")
+
+    return None
+
+
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -2592,15 +2901,28 @@ FLARESOLVERR_SESSION_ID = "df_session"
 
 def get_headers_for_subdomain(subdomain):
     headers = HEADERS.copy()
+    if subdomain == "toonspace":
+        ts_auth = build_toonspace_auth_headers()
+        headers["Origin"] = "https://toon.space"
+        headers["Referer"] = "https://toon.space/"
+        if "User-Agent" in ts_auth:
+            headers["User-Agent"] = ts_auth["User-Agent"]
+        elif "toonspace" in SUBDOMAIN_USER_AGENTS:
+            headers["User-Agent"] = SUBDOMAIN_USER_AGENTS["toonspace"]
+        if "Authorization" in ts_auth:
+            headers["Authorization"] = ts_auth["Authorization"]
+        if "Cookie" in ts_auth:
+            headers["Cookie"] = ts_auth["Cookie"]
+        return headers
     if subdomain:
         if subdomain in SUBDOMAIN_COOKIES:
             headers["Cookie"] = SUBDOMAIN_COOKIES[subdomain]
-        elif GLOBAL_DRAMAFREN_COOKIE and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort"]:
+        elif GLOBAL_DRAMAFREN_COOKIE and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort", "toonspace", "meta_ads"]:
             headers["Cookie"] = GLOBAL_DRAMAFREN_COOKIE
 
         if subdomain in SUBDOMAIN_USER_AGENTS:
             headers["User-Agent"] = SUBDOMAIN_USER_AGENTS[subdomain]
-        elif GLOBAL_DRAMAFREN_USER_AGENT and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort"]:
+        elif GLOBAL_DRAMAFREN_USER_AGENT and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort", "toonspace", "meta_ads"]:
             headers["User-Agent"] = GLOBAL_DRAMAFREN_USER_AGENT
 
         if subdomain == "fanqie":
@@ -2611,6 +2933,10 @@ def get_headers_for_subdomain(subdomain):
             headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         elif subdomain == "vibeshort":
             headers["Referer"] = "https://vibeshort.org/"
+        elif subdomain == "toonspace":
+            headers["Referer"] = "https://toon.space/"
+        elif subdomain == "meta_ads":
+            headers["Referer"] = "https://www.facebook.com/"
         else:
             headers["Referer"] = f"https://{subdomain}.dramafren.org/"
     return headers
@@ -2714,12 +3040,12 @@ def solve_with_flaresolverr(target_url, subdomain=None):
                 if subdomain:
                     SUBDOMAIN_COOKIES[subdomain] = cookie_str
                 # Global clearance cache for all *.dramafren.org subdomains
-                if "dramafren.org" in target_url or (subdomain and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort"]):
+                if "dramafren.org" in target_url or (subdomain and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort", "toonspace"]):
                     GLOBAL_DRAMAFREN_COOKIE = cookie_str
             if ua:
                 if subdomain:
                     SUBDOMAIN_USER_AGENTS[subdomain] = ua
-                if "dramafren.org" in target_url or (subdomain and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort"]):
+                if "dramafren.org" in target_url or (subdomain and subdomain not in ["fanqie", "qqvideo", "hongguo", "vibeshort", "toonspace"]):
                     GLOBAL_DRAMAFREN_USER_AGENT = ua
 
             return SmartResponse(
@@ -2865,6 +3191,18 @@ def map_domain_to_subdomain(url):
     if any(d in domain or d in url_lower for d in ["hongguoduanju.com", "hongguo"]):
         return "hongguo"
 
+    # Isolated Toon.Space domain check (prevents dramafren fallback)
+    if ToonSpaceProvider.is_toonspace_url(url) or domain in ("toon.space", "www.toon.space"):
+        return "toonspace"
+
+    # Isolated Meta Ad Library check
+    if MetaAdsProvider.is_supported_url(url):
+        return "meta_ads"
+
+    # Isolated Dramaora domain check
+    if any(d in domain or d in url_lower for d in ["dramaora.tv", "dramaora"]):
+        return "dramaora"
+
     # Check for direct subdomain
     for sub in SUBDOMAINS:
         if f"{sub}.dramafren.org" in domain:
@@ -2908,10 +3246,21 @@ def map_domain_to_subdomain(url):
         
     return "flickreels"  # Fallback
 
-async def search_subdomain_async(subdomain, title):
+async def search_subdomain_async(subdomain, title, request_headers=None):
     if subdomain == "vibeshort":
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, lambda: search_vibeshort(title))
+    if subdomain == "toonspace":
+        loop = asyncio.get_running_loop()
+        ts_headers = build_toonspace_auth_headers(request_headers)
+        try:
+            return await loop.run_in_executor(
+                None,
+                lambda: TOONSPACE_PROVIDER.search_series(title, request_headers=ts_headers),
+            )
+        except Exception as e:
+            print(f"[ToonSpace] Search failed: {e}")
+            return []
     if subdomain in ["fanqie", "qqvideo", "hongguo"]:
         return []
     search_url = f"https://{subdomain}.dramafren.org/index.php"
@@ -2981,7 +3330,10 @@ async def search_subdomain_async(subdomain, title):
 
 @app.get("/")
 async def root():
-    return FileResponse(os.path.join(BASE_DIR, "index.html"))
+    return FileResponse(
+        os.path.join(BASE_DIR, "index.html"),
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+    )
 
 @app.get("/favicon.ico")
 async def favicon():
@@ -3167,7 +3519,7 @@ def extract_all_urls(text: str) -> list[str]:
             elif any(d in t.lower() for d in [
                 "novelquickapp.com", "fqnovel.com", "changdunovel.com", "douyin.com",
                 "dramafren.org", "flickreels.net", "dramaboxdb.com", "shortmax.org",
-                "moboreels.com", "dramanova.tv", "vibeshort.com", "qq.com"
+                "moboreels.com", "dramanova.tv", "vibeshort.com", "qq.com", "toon.space", "facebook.com/ads/library"
             ]):
                 found.append("https://" + t)
     
@@ -3181,7 +3533,7 @@ def extract_all_urls(text: str) -> list[str]:
             unique_urls.append(cleaned)
     return unique_urls
 
-async def resolve_url_to_results(raw_url: str) -> list[dict]:
+async def resolve_url_to_results(raw_url: str, request_headers: Optional[dict] = None) -> list[dict]:
     raw_url = raw_url.strip()
     if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
         raw_url = "https://" + raw_url
@@ -3262,6 +3614,76 @@ async def resolve_url_to_results(raw_url: str) -> list[dict]:
                 "provider": "vibeshort",
                 "url": vibe_item.get("final_url", raw_url),
                 "cover_url": vibe_item.get("cover", "")
+            }]
+        return []
+
+    # Isolated Meta Ad Library URL handler
+    if subdomain == "meta_ads":
+        if not raw_url.startswith("http"):
+            return []
+        meta_item = await loop.run_in_executor(None, lambda: META_ADS_PROVIDER.scan_url(raw_url))
+        if meta_item:
+            return [{
+                "subdomain": "meta_ads",
+                "id": meta_item["id"],
+                "title": meta_item["title"],
+                "slug": meta_item["slug"],
+                "provider": "meta_ads",
+                "url": meta_item.get("final_url", raw_url),
+                "cover_url": meta_item.get("cover", ""),
+                "episodes_count": meta_item.get("episodes_count", 0),
+            }]
+        return []
+
+    # Isolated Toon.Space URL handler (strict domain isolation — never falls back to dramafren)
+    if subdomain == "toonspace":
+        if not raw_url.startswith("http"):
+            return []
+        ts_headers = build_toonspace_auth_headers(request_headers)
+        ts_item = await loop.run_in_executor(
+            None,
+            lambda: TOONSPACE_PROVIDER.scan_content(raw_url, request_headers=ts_headers),
+        )
+        if ts_item:
+            return [{
+                "subdomain": "toonspace",
+                "id": ts_item["id"],
+                "title": ts_item["title"],
+                "slug": ts_item.get("final_url") or ts_item["slug"],
+                "url_slug": ts_item["slug"],
+                "tab": ts_item.get("tab", "movies"),
+                "provider": "toonspace",
+                "url": ts_item.get("final_url", raw_url),
+                "cover_url": ts_item.get("cover", ""),
+                "episodes_count": ts_item.get("episodes_count", 0),
+                "catalogue_total": ts_item.get("catalogue_total", ts_item.get("episodes_count", 0)),
+                "discovered_count": ts_item.get("discovered_count", ts_item.get("episodes_count", 0)),
+                "downloadable_count": ts_item.get("downloadable_count", ts_item.get("ready_count", 0)),
+                "missing_count": ts_item.get("missing_count", 0),
+                "duplicate_count": ts_item.get("duplicate_count", 0),
+                "movies_count": ts_item.get("movies_count", 0),
+                "anime_count": ts_item.get("anime_count", 0),
+                "comic_episodes_count": ts_item.get("comic_episodes_count", 0),
+                "free_episodes_count": ts_item.get("free_episodes_count", 0),
+                "premium_episodes_count": ts_item.get("premium_count", 0),
+            }]
+        return []
+
+    # Isolated Dramaora URL handler
+    if subdomain == "dramaora":
+        if not raw_url.startswith("http"):
+            return []
+        dramaora_item = await loop.run_in_executor(None, lambda: fetch_dramaora_item_data(raw_url))
+        if dramaora_item:
+            return [{
+                "subdomain": "dramaora",
+                "id": dramaora_item["id"],
+                "title": dramaora_item["title"],
+                "slug": raw_url,
+                "provider": "dramaora",
+                "url": dramaora_item.get("final_url", raw_url),
+                "cover_url": dramaora_item.get("cover", ""),
+                "episodes_count": len(dramaora_item.get("episodes", []))
             }]
         return []
 
@@ -3404,7 +3826,8 @@ async def resolve_url_to_results(raw_url: str) -> list[dict]:
     return []
 
 @app.post("/api/search")
-async def search_drama(req: SearchRequest):
+async def search_drama(req: SearchRequest, request: Request = None):
+    req_headers = build_toonspace_auth_headers(dict(request.headers), from_http_request=True) if request else None
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Query cannot be empty")
@@ -3413,7 +3836,7 @@ async def search_drama(req: SearchRequest):
     
     if len(urls) > 1:
         print(f"Batch searching {len(urls)} URLs concurrently...")
-        tasks = [resolve_url_to_results(u) for u in urls]
+        tasks = [resolve_url_to_results(u, request_headers=req_headers) for u in urls]
         resolved = await asyncio.gather(*tasks, return_exceptions=True)
         results = []
         for r in resolved:
@@ -3427,7 +3850,14 @@ async def search_drama(req: SearchRequest):
             "total_urls": len(urls)
         }
     elif len(urls) == 1:
-        res = await resolve_url_to_results(urls[0])
+        try:
+            res = await resolve_url_to_results(urls[0], request_headers=req_headers)
+        except ToonSpaceURLValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except ToonSpaceAPIError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
         if res:
             return {
                 "source": "url",
@@ -3438,7 +3868,7 @@ async def search_drama(req: SearchRequest):
     else:
         # Search across all subdomains concurrently by text query
         print(f"Searching concurrently for '{query}' across all subdomains...")
-        tasks = [search_subdomain_async(sub, query) for sub in SUBDOMAINS]
+        tasks = [search_subdomain_async(sub, query, request_headers=req_headers) for sub in SUBDOMAINS]
         all_results = await asyncio.gather(*tasks)
         flat_results = [item for sublist in all_results for item in sublist]
         return {
@@ -3447,13 +3877,14 @@ async def search_drama(req: SearchRequest):
         }
 
 @app.post("/api/parse")
-async def parse_drama(req: ParseRequest):
+async def parse_drama(req: ParseRequest, request: Request = None):
     loop = asyncio.get_running_loop()
+    req_headers = build_toonspace_auth_headers(dict(request.headers), from_http_request=True) if request else None
     # Call internal parser
-    result = await _parse_drama_internal(req)
+    result = await _parse_drama_internal(req, request_headers=req_headers)
     
-    # Run through AI Pipeline for Translation
-    if ai_pipeline:
+    # Run through AI Pipeline for Translation (skip Meta Ad Library advertiser pages)
+    if ai_pipeline and req.subdomain != "meta_ads":
         try:
             result["original_title"] = result["title"]
             ai_data = await loop.run_in_executor(None, lambda: ai_pipeline.translate_and_generate_text(result["title"], result.get("description", "")))
@@ -3465,7 +3896,7 @@ async def parse_drama(req: ParseRequest):
             
     return result
 
-async def _parse_drama_internal(req: ParseRequest):
+async def _parse_drama_internal(req: ParseRequest, request_headers: Optional[dict] = None):
     loop = asyncio.get_running_loop()
     title = ""
     cover_url = ""
@@ -3515,6 +3946,94 @@ async def _parse_drama_internal(req: ParseRequest):
                 "description": vibe_item.get("description", ""),
                 "episodes": vibe_item.get("episodes", [])
             }
+
+        # Isolated Meta Ad Library parser
+        if req.subdomain == "meta_ads":
+            target_url = req.slug if (req.slug and req.slug.startswith("http")) else req.id
+            try:
+                meta_item = await loop.run_in_executor(None, lambda: META_ADS_PROVIDER.scan_url(target_url))
+            except Exception as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+            return {
+                "id": meta_item["id"],
+                "slug": meta_item["slug"],
+                "provider": "meta_ads",
+                "title": meta_item["title"],
+                "cover": meta_item.get("cover", ""),
+                "description": meta_item.get("description", ""),
+                "episodes_count": meta_item.get("episodes_count", 0),
+                "episodes": meta_item.get("episodes", []),
+            }
+
+        # Isolated Toon.Space parser
+        if req.subdomain == "toonspace":
+            ts_headers = build_toonspace_auth_headers(request_headers)
+            target_ref = req.slug if (req.slug and ToonSpaceProvider.is_toonspace_url(req.slug)) else (req.id or req.slug or "")
+            try:
+                ts_item = await loop.run_in_executor(
+                    None,
+                    lambda: TOONSPACE_PROVIDER.scan_content(target_ref, request_headers=ts_headers),
+                )
+            except ToonSpaceAPIError as exc:
+                if req.slug and req.slug != target_ref:
+                    try:
+                        ts_item = await loop.run_in_executor(
+                            None,
+                            lambda: TOONSPACE_PROVIDER.scan_content(req.slug, request_headers=ts_headers),
+                        )
+                    except ToonSpaceURLValidationError as v_exc:
+                        raise HTTPException(status_code=400, detail=str(v_exc))
+                    except ToonSpaceAPIError as a_exc:
+                        raise HTTPException(status_code=404, detail=str(a_exc))
+                else:
+                    raise HTTPException(status_code=404, detail=str(exc))
+            except ToonSpaceURLValidationError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            return {
+                "id": ts_item["id"],
+                "toon_id": ts_item["toon_id"],
+                "document_id": ts_item["document_id"],
+                "slug": ts_item.get("final_url") or ts_item["slug"],
+                "url_slug": ts_item["slug"],
+                "url": ts_item.get("final_url", ""),
+                "final_url": ts_item.get("final_url", ""),
+                "provider": "toonspace",
+                "content_kind": ts_item.get("content_kind", "movie"),
+                "tab": ts_item.get("tab", "movies"),
+                "title": ts_item["title"],
+                "cover": ts_item.get("cover", ""),
+                "description": ts_item.get("description", ""),
+                "free_episodes_count": ts_item.get("free_episodes_count", 0),
+                "premium_episodes_count": ts_item.get("premium_count", 0),
+                "ready_count": ts_item.get("ready_count", 0),
+                "downloadable_count": ts_item.get("downloadable_count", ts_item.get("ready_count", 0)),
+                "authenticated": ts_item.get("authenticated", False),
+                "upstream_entitlement_missing_count": ts_item.get("upstream_entitlement_missing_count", 0),
+                "episodes_count": ts_item.get("episodes_count", 0),
+                "catalogue_total": ts_item.get("catalogue_total", ts_item.get("episodes_count", 0)),
+                "discovered_count": ts_item.get("discovered_count", ts_item.get("episodes_count", 0)),
+                "missing_count": ts_item.get("missing_count", 0),
+                "duplicate_count": ts_item.get("duplicate_count", 0),
+                "movies_count": ts_item.get("movies_count", 0),
+                "anime_count": ts_item.get("anime_count", 0),
+                "comic_episodes_count": ts_item.get("comic_episodes_count", 0),
+                "pagination": ts_item.get("pagination", {}),
+                "selected_episode_index": ts_item.get("selected_episode_index"),
+                "episodes": ts_item.get("episodes", []),
+            }
+
+        # Isolated Dramaora parser
+        if req.subdomain == "dramaora":
+            target_url = req.slug if (req.slug and req.slug.startswith("http")) else req.id
+            dramaora_item = await loop.run_in_executor(None, lambda: fetch_dramaora_item_data(target_url))
+            if dramaora_item:
+                return {
+                    "title": dramaora_item["title"],
+                    "cover": dramaora_item.get("cover", ""),
+                    "description": dramaora_item.get("description", ""),
+                    "episodes": dramaora_item.get("episodes", [])
+                }
+            raise HTTPException(status_code=404, detail="Failed to fetch Dramaora episodes")
 
         # Isolated DramaPops parser
         if req.subdomain == "dramapops":
@@ -3983,7 +4502,7 @@ async def run_ffmpeg_async(cmd):
         print(f"FFmpeg execution failed: {e}")
         return False
 
-async def download_episode_task(subdomain: str, show_id: str, ep: int, show_title: str, slug: str = None, provider: str = None, cover: str = None, proxy: str = None):
+async def download_episode_task(subdomain: str, show_id: str, ep: int, show_title: str, slug: str = None, provider: str = None, cover: str = None, proxy: str = None, request_headers: dict = None, untrusted_payload: dict = None):
     job_id = f"{subdomain}_{show_id}_{ep}"
     
     active_downloads[job_id] = {
@@ -4005,6 +4524,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
     session = requests.Session(impersonate="chrome")
     video_url = None
     is_hls = None
+    ts_resolved_dl_headers = None
 
     # =========================================================================
     # PHASE 1: Stream & Metadata Resolution (Governed by FETCH_SEM)
@@ -4078,6 +4598,80 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 target_url = slug if (slug and slug.startswith("http")) else f"https://vibeshort.org/watch/{slug or show_id}/{ep}"
                 loop = asyncio.get_running_loop()
                 video_url = await loop.run_in_executor(None, lambda: resolve_vibeshort_episode_stream(slug or show_id, ep, target_url))
+                if video_url:
+                    is_hls = ".m3u8" in video_url.lower() or "/hls" in video_url.lower()
+
+            # Fast path for Meta Ad Library
+            elif subdomain == "meta_ads":
+                loop = asyncio.get_running_loop()
+                stream_info = await loop.run_in_executor(
+                    None,
+                    lambda: META_ADS_PROVIDER.resolve_episode_stream(show_id, ep, slug)
+                )
+                video_url = stream_info.get("stream_url")
+                is_hls = bool(stream_info.get("is_hls", False))
+
+            # Fast path for Toon.Space (Normal Authorized Playback — No Local Admin RBAC)
+            elif subdomain == "toonspace":
+                loop = asyncio.get_running_loop()
+                effective_ts_headers = build_toonspace_auth_headers(request_headers)
+                ts_stream_ref = slug if (slug and ToonSpaceProvider.is_toonspace_url(slug)) else (show_id or slug)
+                try:
+                    stream_grant = await loop.run_in_executor(
+                        None,
+                        lambda: TOONSPACE_PROVIDER.resolve_download_stream(
+                            toon_id_or_slug=ts_stream_ref,
+                            episode_index=ep,
+                            request_headers=effective_ts_headers,
+                        )
+                    )
+                    video_url = stream_grant.get("stream_url")
+                    is_hls = bool(stream_grant.get("is_hls", False))
+                    ts_resolved_dl_headers = stream_grant.get("download_headers") or (
+                        build_media_download_headers(video_url, effective_ts_headers) if video_url else None
+                    )
+                except ToonSpaceDownloadError as ts_dl_exc:
+                    if job_id in active_downloads:
+                        active_downloads[job_id]["status"] = "failed"
+                        active_downloads[job_id]["message"] = ts_dl_exc.display_message
+                        active_downloads[job_id]["error_code"] = ts_dl_exc.error_code
+                        active_downloads[job_id]["http_status"] = ts_dl_exc.http_status
+                        active_downloads[job_id]["http_response"] = ts_dl_exc.http_response
+                        active_downloads[job_id]["retryable"] = ts_dl_exc.retryable
+                        await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
+                    return False
+                except ToonSpaceAPIError as ts_api_exc:
+                    if ts_api_exc.status_code is not None:
+                        mapped = classify_http_download_failure(ts_api_exc.status_code, ts_api_exc.response_body)
+                    else:
+                        mapped = ToonSpaceDownloadError(
+                            "Connection failed",
+                            error_code="connection_failed",
+                            http_response=ts_api_exc.response_body or str(ts_api_exc),
+                            retryable=True,
+                        )
+                    if job_id in active_downloads:
+                        active_downloads[job_id]["status"] = "failed"
+                        active_downloads[job_id]["message"] = mapped.display_message
+                        active_downloads[job_id]["error_code"] = mapped.error_code
+                        active_downloads[job_id]["http_status"] = mapped.http_status
+                        active_downloads[job_id]["http_response"] = mapped.http_response
+                        active_downloads[job_id]["retryable"] = mapped.retryable
+                        await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
+                    return False
+                except ToonSpaceError as ts_exc:
+                    if job_id in active_downloads:
+                        active_downloads[job_id]["status"] = "failed"
+                        active_downloads[job_id]["message"] = str(ts_exc)
+                        await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
+                    return False
+
+            # Fast path for Dramaora
+            elif subdomain == "dramaora":
+                print(f"DEBUG: Fast path activated for Dramaora ID {show_id} EP {ep}")
+                target_url = slug if (slug and slug.startswith("http")) else target_ep_url
+                loop = asyncio.get_running_loop()
+                video_url = await loop.run_in_executor(None, lambda: resolve_dramaora_episode_stream(show_id, ep, target_url))
                 if video_url:
                     is_hls = ".m3u8" in video_url.lower() or "/hls" in video_url.lower()
 
@@ -4201,13 +4795,13 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 except Exception as e:
                     print(f"DEBUG: Fast path failed: {e}")
 
-            if not video_url and subdomain in ["fanqie", "qqvideo", "hongguo", "direct"]:
+            if not video_url and subdomain in ["fanqie", "qqvideo", "hongguo", "direct", "toonspace", "meta_ads"]:
                 active_downloads[job_id]["status"] = "error"
                 active_downloads[job_id]["message"] = f"Failed to extract native {subdomain} stream. Video may be locked or unavailable."
                 await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
                 return False
 
-            if not video_url and subdomain not in ["fanqie", "qqvideo", "hongguo", "direct"]:
+            if not video_url and subdomain not in ["fanqie", "qqvideo", "hongguo", "direct", "toonspace", "meta_ads"]:
                 # Establish session cookies by opening detail page first and resolving exact episode URL
                 detail_url = None
                 watch_url = None
@@ -4649,7 +5243,12 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                     if is_mp4:
                         try:
                             loop = asyncio.get_running_loop()
-                            check_res = await loop.run_in_executor(None, lambda url=video_url: session.get(url, headers={"Range": "bytes=0-100", **get_headers_for_subdomain(subdomain)}, timeout=10, verify=False))
+                            probe_base_hdrs = (
+                                dict(ts_resolved_dl_headers)
+                                if (subdomain == "toonspace" and ts_resolved_dl_headers)
+                                else get_headers_for_subdomain(subdomain)
+                            )
+                            check_res = await loop.run_in_executor(None, lambda url=video_url, bh=probe_base_hdrs: session.get(url, headers={"Range": "bytes=0-100", **bh}, timeout=10, verify=False))
                             if check_res.status_code in [200, 206] and "#EXTM3U" in check_res.text:
                                 is_mp4 = False
                                 is_hls = True
@@ -4663,8 +5262,14 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
                 
                 loop = asyncio.get_running_loop()
+                cancelling_flag = [False]
                 def download_direct_mp4():
-                    dl_headers = get_headers_for_subdomain(subdomain).copy()
+                    if subdomain == "toonspace" and ts_resolved_dl_headers:
+                        dl_headers = dict(ts_resolved_dl_headers)
+                    elif subdomain == "toonspace":
+                        dl_headers = build_media_download_headers(video_url, build_toonspace_auth_headers(request_headers))
+                    else:
+                        dl_headers = get_headers_for_subdomain(subdomain).copy()
                     
                     enc_info = ENCRYPT_INFO.get(video_url, {})
                     is_mobile = enc_info.get("is_mobile", False)
@@ -4685,18 +5290,24 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                     sess = get_shared_session()
                     
                     total_len = 0
-                    try:
-                        h_res = sess.head(video_url, headers=dl_headers, timeout=6, verify=False)
-                        if h_res.status_code in [200, 206]:
-                            total_len = int(h_res.headers.get('content-length', 0))
-                    except Exception:
-                        pass
+                    # Presigned AWS SigV4 GET URLs bind the HTTP method ('GET') into the signature;
+                    # skip HEAD for SigV4 URLs to avoid S3 403 SignatureDoesNotMatch.
+                    if "X-Amz-Signature=" not in video_url:
+                        try:
+                            h_res = sess.head(video_url, headers=dl_headers, timeout=6, verify=False)
+                            if h_res.status_code in [200, 206]:
+                                total_len = int(h_res.headers.get('content-length', 0))
+                        except Exception:
+                            pass
                         
                     if total_len == 0:
                         try:
                             g_probe = sess.get(video_url, headers=dl_headers, stream=True, timeout=6, verify=False)
-                            if g_probe.status_code in [200, 206]:
-                                total_len = int(g_probe.headers.get('content-length', 0))
+                            try:
+                                if g_probe.status_code in [200, 206]:
+                                    total_len = int(g_probe.headers.get('content-length', 0))
+                            finally:
+                                g_probe.close()
                         except Exception:
                             pass
                             
@@ -4724,6 +5335,13 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                             r_headers["Range"] = f"bytes={start_b}-{end_b}"
                             res = sess.get(video_url, headers=r_headers, stream=True, timeout=30, verify=False)
                             if res.status_code not in [200, 206]:
+                                if subdomain == "toonspace":
+                                    raw_err = ""
+                                    try:
+                                        raw_err = res.text[:500]
+                                    except Exception:
+                                        pass
+                                    raise classify_http_download_failure(res.status_code, raw_err, media_url=video_url)
                                 raise Exception(f"Chunk {part_id} HTTP error: {res.status_code}")
                             with open(target_file, "r+b") as fp:
                                 fp.seek(start_b)
@@ -4744,14 +5362,24 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                     else:
                         res = sess.get(video_url, headers=dl_headers, stream=True, timeout=30, verify=False)
                         if res.status_code not in [200, 206]:
+                            if subdomain == "toonspace":
+                                raw_err = ""
+                                try:
+                                    raw_err = res.text[:500]
+                                except Exception:
+                                    pass
+                                raise classify_http_download_failure(res.status_code, raw_err, media_url=video_url)
                             raise Exception(f"CDN returned HTTP {res.status_code} while downloading stream")
+                        aborted = False
                         with open(target_file, 'wb') as f:
                             downloaded_b = 0
                             last_update = time.time()
                             for chunk in res.iter_content(chunk_size=512*1024):
-                                if job_id not in active_downloads:
+                                if job_id not in active_downloads or cancelling_flag[0]:
+                                    aborted = True
                                     break
                                 if job_id in active_tasks and active_tasks[job_id].cancelled():
+                                    aborted = True
                                     break
                                 if chunk:
                                     f.write(chunk)
@@ -4766,6 +5394,13 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                                                 broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]}),
                                                 loop
                                             )
+                        if aborted or cancelling_flag[0] or job_id not in active_downloads or (job_id in active_tasks and active_tasks[job_id].cancelled()):
+                            try:
+                                if os.path.exists(target_file):
+                                    os.remove(target_file)
+                            except Exception:
+                                pass
+                            return False
                                     
                     # --- Instant Stream Copy & In-Memory DRM Decryption ---
                     if spade_a:
@@ -4787,12 +5422,22 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                         
                     return True
                     
-                await loop.run_in_executor(None, download_direct_mp4)
+                try:
+                    dl_ok = await loop.run_in_executor(None, download_direct_mp4)
+                except asyncio.CancelledError:
+                    cancelling_flag[0] = True
+                    raise
+                if not dl_ok:
+                    return False
                 
                 if job_id in active_downloads:
                     active_downloads[job_id]["progress"] = 100
                     active_downloads[job_id]["status"] = "completed"
-                    active_downloads[job_id]["message"] = f"Finished! Saved to downloads/{clean_filename(show_title)}/EP{ep}.mp4"
+                    active_downloads[job_id]["message"] = (
+                        "Completed"
+                        if subdomain == "toonspace"
+                        else f"Finished! Saved to downloads/{clean_filename(show_title)}/EP{ep}.mp4"
+                    )
                     active_downloads[job_id]["save_path"] = os.path.abspath(output_mp4)
                     await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
             else:
@@ -4812,8 +5457,13 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 elif subdomain == "qqvideo" and QQ_PROXY_URL:
                     ffmpeg_direct_cmd.extend(["-http_proxy", QQ_PROXY_URL])
                     
+                ffmpeg_hdr_lines = [f"User-Agent: {user_agent}"]
+                if subdomain == "toonspace":
+                    eff_hls_hdrs = dict(ts_resolved_dl_headers) if ts_resolved_dl_headers else build_media_download_headers(hls_url, build_toonspace_auth_headers(request_headers))
+                    user_agent = eff_hls_hdrs.get("User-Agent", user_agent)
+                    ffmpeg_hdr_lines = [f"{hk}: {hv}" for hk, hv in eff_hls_hdrs.items() if hk.lower() != "accept"]
                 ffmpeg_direct_cmd.extend([
-                    "-headers", f"User-Agent: {user_agent}\r\n",
+                    "-headers", "\r\n".join(ffmpeg_hdr_lines) + "\r\n",
                     "-f", "hls",
                     "-i", hls_url,
                     "-c", "copy",
@@ -4831,9 +5481,12 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                     await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
                     
                     # Fetch HLS playlist text
-                    hls_headers = get_headers_for_subdomain(subdomain).copy()
-                    if "Referer" in hls_headers:
-                        del hls_headers["Referer"]
+                    if subdomain == "toonspace":
+                        hls_headers = dict(ts_resolved_dl_headers) if ts_resolved_dl_headers else build_media_download_headers(hls_url, build_toonspace_auth_headers(request_headers))
+                    else:
+                        hls_headers = get_headers_for_subdomain(subdomain).copy()
+                        if "Referer" in hls_headers:
+                            del hls_headers["Referer"]
                     hls_res = await fetch_url_async(session, hls_url, headers=hls_headers, timeout=25)
                         
                     m3u8_text = hls_res.text
@@ -4860,7 +5513,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                                     
                                     if master_query and "?" not in stream_url:
                                         stream_url += f"?{master_query}"
-                                    elif master_query:
+                                    elif master_query and "X-Amz-Signature=" not in stream_url:
                                         stream_url += f"&{master_query}"
                                     break
                         
@@ -4904,7 +5557,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                             ts_url = base_path + ts_file
                             if query_str and "?" not in ts_url:
                                 ts_url += f"?{query_str}"
-                            elif query_str:
+                            elif query_str and "X-Amz-Signature=" not in ts_url:
                                 ts_url += f"&{query_str}"
                                 
                         segment_path = os.path.join(temp_dir, f"seg_{idx:04d}.ts")
@@ -4914,9 +5567,12 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                             nonlocal downloaded_count, last_broadcast
                             if job_id not in active_downloads:
                                 return
-                            seg_headers = get_headers_for_subdomain(subdomain).copy()
-                            if "Referer" in seg_headers:
-                                del seg_headers["Referer"]
+                            if subdomain == "toonspace":
+                                seg_headers = build_media_download_headers(url, ts_resolved_dl_headers or build_toonspace_auth_headers(request_headers))
+                            else:
+                                seg_headers = get_headers_for_subdomain(subdomain).copy()
+                                if "Referer" in seg_headers:
+                                    del seg_headers["Referer"]
                             succ = await download_segment_async(session, url, seg_headers, path, sem)
                             if not succ:
                                 raise Exception(f"Failed to download segment index {current_idx+1}")
@@ -4963,7 +5619,11 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 if job_id in active_downloads:
                     active_downloads[job_id]["progress"] = 100
                     active_downloads[job_id]["status"] = "completed"
-                    active_downloads[job_id]["message"] = f"Finished! Saved to downloads/{clean_filename(show_title)}/EP{ep}.mp4"
+                    active_downloads[job_id]["message"] = (
+                        "Completed"
+                        if subdomain == "toonspace"
+                        else f"Finished! Saved to downloads/{clean_filename(show_title)}/EP{ep}.mp4"
+                    )
                     active_downloads[job_id]["save_path"] = os.path.abspath(output_mp4)
                     await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
             
@@ -4971,11 +5631,47 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
             temp_dir = f"temp_{show_id}_{ep}"
             shutil.rmtree(temp_dir, ignore_errors=True)
             
+        except asyncio.CancelledError:
+            if job_id in active_downloads:
+                active_downloads[job_id]["status"] = "cancelled"
+                active_downloads[job_id]["message"] = "Cancelled"
+                await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
+            temp_dir = f"temp_{show_id}_{ep}"
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            if 'output_mp4' in locals():
+                for candidate_path in (output_mp4 + ".tmp", output_mp4):
+                    if os.path.exists(candidate_path):
+                        try:
+                            os.remove(candidate_path)
+                        except Exception:
+                            pass
+            raise
+        except ToonSpaceDownloadError as ts_dl_exc:
+            if job_id in active_downloads:
+                active_downloads[job_id]["status"] = "failed"
+                active_downloads[job_id]["message"] = ts_dl_exc.display_message
+                active_downloads[job_id]["error_code"] = ts_dl_exc.error_code
+                active_downloads[job_id]["http_status"] = ts_dl_exc.http_status
+                active_downloads[job_id]["http_response"] = ts_dl_exc.http_response
+                active_downloads[job_id]["retryable"] = ts_dl_exc.retryable
+                await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
+            temp_dir = f"temp_{show_id}_{ep}"
+            shutil.rmtree(temp_dir, ignore_errors=True)
         except Exception as e:
             print(f"Download failed for EP {ep}: {e}")
             if job_id in active_downloads:
                 active_downloads[job_id]["status"] = "failed"
-                active_downloads[job_id]["message"] = f"Error: {str(e)}"
+                if subdomain == "toonspace":
+                    import requests as _std_req
+                    if isinstance(e, (_std_req.exceptions.RequestException, OSError, TimeoutError, ConnectionError)):
+                        active_downloads[job_id]["message"] = "Connection failed"
+                        active_downloads[job_id]["error_code"] = "connection_failed"
+                        active_downloads[job_id]["http_response"] = str(e)
+                        active_downloads[job_id]["retryable"] = True
+                    else:
+                        active_downloads[job_id]["message"] = str(e)
+                else:
+                    active_downloads[job_id]["message"] = f"Error: {str(e)}"
                 await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
             # Cleanup if temp dir exists
             temp_dir = f"temp_{show_id}_{ep}"
@@ -5028,7 +5724,39 @@ async def process_cover_task(show_title: str, cover_url: str):
             print(f"Error downloading cover {url}: {e}")
 
 @app.post("/api/download")
-async def start_download(req: DownloadRequest):
+async def start_download(req: DownloadRequest, request: Request):
+    raw_req_headers = dict(request.headers) if request else {}
+    req_headers = (
+        build_toonspace_auth_headers(raw_req_headers, from_http_request=bool(request))
+        if req.subdomain == "toonspace"
+        else raw_req_headers
+    )
+    untrusted_payload = req.model_dump() if hasattr(req, "model_dump") else req.dict()
+
+    if req.subdomain == "toonspace":
+        if not req.episodes:
+            raise HTTPException(status_code=400, detail="Select at least one episode to download.")
+        loop = asyncio.get_running_loop()
+        ts_dl_headers = req_headers
+        try:
+            meta = await loop.run_in_executor(
+                None,
+                lambda: TOONSPACE_PROVIDER.scan_content(
+                    req.slug if (req.slug and ToonSpaceProvider.is_toonspace_url(req.slug)) else (req.id or req.slug or ""),
+                    request_headers=ts_dl_headers,
+                )
+            )
+            known_eps = {int(e["ep"]) for e in meta.get("episodes", [])}
+        except ToonSpaceURLValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except ToonSpaceAPIError as exc:
+            status = exc.status_code if exc.status_code in (401, 403, 404) else 502
+            mapped = classify_http_download_failure(exc.status_code, exc.response_body) if exc.status_code else None
+            raise HTTPException(status_code=status, detail=mapped.display_message if mapped else "Connection failed")
+        for ep_idx in req.episodes:
+            if int(ep_idx) not in known_eps:
+                raise HTTPException(status_code=404, detail="Media file not found")
+
     clean_title = clean_filename(req.show_title)
     download_dir = os.path.join(BASE_DIR, "downloads", clean_title)
     os.makedirs(download_dir, exist_ok=True)
@@ -5065,7 +5793,7 @@ async def start_download(req: DownloadRequest):
             "provider": req.provider,
             "cover": req.cover
         }
-        task = asyncio.create_task(download_episode_task(req.subdomain, req.id, ep, req.show_title, req.slug, req.provider, req.cover, req.proxy))
+        task = asyncio.create_task(download_episode_task(req.subdomain, req.id, ep, req.show_title, req.slug, req.provider, req.cover, req.proxy, req_headers, untrusted_payload))
         active_tasks[job_id] = task
 
     return {"status": "enqueued", "count": len(req.episodes)}

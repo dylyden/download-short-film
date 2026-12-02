@@ -23,6 +23,50 @@ let currentCover = null;
 let activeDownloadsState = {};
 let ws = null;
 
+function getSubdomainRequestHeaders(subdomain = null) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (!subdomain || subdomain === 'toonspace') {
+        const tsSession = (localStorage.getItem('df_cookie_toonspace') || '').trim();
+        const tsUA = (localStorage.getItem('df_ua_toonspace') || '').trim();
+        if (tsSession && tsSession !== 'cf_clearance=') {
+            headers['X-ToonSpace-Session'] = tsSession;
+        }
+        if (tsUA) {
+            headers['X-ToonSpace-User-Agent'] = tsUA;
+        }
+    }
+    return headers;
+}
+
+function getDownloadRequestHeaders(subdomain = null) {
+    return getSubdomainRequestHeaders(subdomain || currentSubdomain);
+}
+
+async function syncSavedCookiesToBackend() {
+    const selectSub = document.getElementById('cookie-subdomain');
+    if (!selectSub) return;
+    const subdomainsList = Array.from(selectSub.options).map(opt => opt.value);
+    await Promise.all(subdomainsList.map(async (sub) => {
+        const cookieVal = localStorage.getItem(`df_cookie_${sub}`);
+        const uaVal = localStorage.getItem(`df_ua_${sub}`);
+        if (cookieVal && cookieVal !== 'cf_clearance=') {
+            try {
+                await fetch('/api/cookies', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        subdomain: sub,
+                        cookie: cookieVal,
+                        user_agent: uaVal || null
+                    })
+                });
+            } catch (e) {
+                console.error(`Error syncing cookies for ${sub}:`, e);
+            }
+        }
+    }));
+}
+
 // Document Ready
 document.addEventListener('DOMContentLoaded', () => {
     logToConsole('Application initialized.', 'system');
@@ -96,11 +140,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
     
-    // Episode actions
+    // Episode actions — allow selection of EVERY episode regardless of Free/Premium badge
     const btnSelectAll = document.getElementById('btn-select-all');
     if (btnSelectAll) {
         btnSelectAll.addEventListener('click', () => {
-            document.querySelectorAll('.ep-checkbox').forEach(cb => cb.checked = true);
+            document.querySelectorAll('.ep-checkbox').forEach(cb => {
+                cb.checked = true;
+            });
         });
     }
     
@@ -115,6 +161,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnDownloadSelected) {
         btnDownloadSelected.addEventListener('click', startSelectedDownloads);
     }
+
+    initEpisodeDragSelection();
     
     // Clear logs
     const btnClearLogs = document.getElementById('btn-clear-logs');
@@ -164,6 +212,176 @@ document.addEventListener('DOMContentLoaded', () => {
     initCookiesSettings();
 });
 
+// Hold Left-Click Drag & Rubber-Band Marquee Selection across Episode Grid
+function initEpisodeDragSelection() {
+    const gridEl = document.getElementById('episode-grid');
+    if (!gridEl || gridEl.dataset.dragBound === 'true') return;
+    gridEl.dataset.dragBound = 'true';
+
+    let isDragging = false;
+    let dragMode = 'marquee'; // 'paint' | 'marquee'
+    let dragTargetState = true;
+    let startClientX = 0;
+    let startClientY = 0;
+    let preDragStates = new Map();
+    let marqueeEl = null;
+    let autoScrollRaf = null;
+    let lastClientX = 0;
+    let lastClientY = 0;
+
+    const getCardCheckbox = (target) => {
+        const el = target && target.nodeType === 1 ? target : (target ? target.parentElement : null);
+        const card = el ? el.closest('.ep-checkbox-card') : null;
+        return card ? card.querySelector('.ep-checkbox') : null;
+    };
+
+    const ensureMarquee = () => {
+        if (!marqueeEl) {
+            marqueeEl = document.createElement('div');
+            marqueeEl.className = 'ep-marquee-box hidden';
+            document.body.appendChild(marqueeEl);
+        }
+        return marqueeEl;
+    };
+
+    const updateMarqueeSelection = (clientX, clientY) => {
+        const box = ensureMarquee();
+        const left = Math.min(startClientX, clientX);
+        const top = Math.min(startClientY, clientY);
+        const width = Math.abs(clientX - startClientX);
+        const height = Math.abs(clientY - startClientY);
+
+        if (width > 4 || height > 4) {
+            box.classList.remove('hidden');
+            box.style.left = `${left}px`;
+            box.style.top = `${top}px`;
+            box.style.width = `${width}px`;
+            box.style.height = `${height}px`;
+        } else {
+            box.classList.add('hidden');
+        }
+
+        const right = left + width;
+        const bottom = top + height;
+
+        gridEl.querySelectorAll('.ep-checkbox-card').forEach((card) => {
+            const cb = card.querySelector('.ep-checkbox');
+            if (!cb) return;
+            const rect = card.getBoundingClientRect();
+            const intersects = !(rect.right < left || rect.left > right || rect.bottom < top || rect.top > bottom);
+            if (intersects) {
+                cb.checked = dragTargetState;
+            } else if (preDragStates.has(cb)) {
+                cb.checked = preDragStates.get(cb);
+            }
+        });
+    };
+
+    const stopAutoScroll = () => {
+        if (autoScrollRaf) {
+            cancelAnimationFrame(autoScrollRaf);
+            autoScrollRaf = null;
+        }
+    };
+
+    const runAutoScroll = () => {
+        if (!isDragging) {
+            stopAutoScroll();
+            return;
+        }
+        const gridRect = gridEl.getBoundingClientRect();
+        const edgeZone = 36;
+        let delta = 0;
+        if (lastClientY < gridRect.top + edgeZone) {
+            delta = -10;
+        } else if (lastClientY > gridRect.bottom - edgeZone) {
+            delta = 10;
+        }
+        if (delta !== 0) {
+            const prevScroll = gridEl.scrollTop;
+            gridEl.scrollTop += delta;
+            const scrolled = gridEl.scrollTop - prevScroll;
+            if (scrolled !== 0 && dragMode === 'marquee') {
+                startClientY -= scrolled;
+                updateMarqueeSelection(lastClientX, lastClientY);
+            }
+        }
+        autoScrollRaf = requestAnimationFrame(runAutoScroll);
+    };
+
+    // Suppress native label->checkbox toggle so pointer logic has sole control
+    gridEl.addEventListener('click', (e) => {
+        if (e.target && e.target.closest && e.target.closest('.ep-checkbox-card')) {
+            e.preventDefault();
+        }
+    });
+
+    gridEl.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        // Ignore clicks on scrollbar track itself
+        if (e.offsetX > gridEl.clientWidth && e.target === gridEl) return;
+
+        e.preventDefault();
+        isDragging = true;
+        startClientX = e.clientX;
+        startClientY = e.clientY;
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+
+        preDragStates.clear();
+        gridEl.querySelectorAll('.ep-checkbox').forEach((c) => {
+            preDragStates.set(c, c.checked);
+        });
+
+        const directCb = getCardCheckbox(e.target);
+        dragMode = 'marquee';
+        if (directCb) {
+            dragTargetState = !directCb.checked;
+            directCb.checked = dragTargetState;
+        } else {
+            dragTargetState = true;
+        }
+
+        stopAutoScroll();
+        autoScrollRaf = requestAnimationFrame(runAutoScroll);
+    });
+
+    window.addEventListener('pointermove', (e) => {
+        if (!isDragging) return;
+        if ((e.buttons & 1) === 0) {
+            finishDrag();
+            return;
+        }
+        lastClientX = e.clientX;
+        lastClientY = e.clientY;
+
+        if (dragMode === 'marquee') {
+            updateMarqueeSelection(e.clientX, e.clientY);
+        } else {
+            // Paint mode: toggle any card under the pointer, OR switch to marquee if dragging across rows/gaps
+            const hitEl = document.elementFromPoint(e.clientX, e.clientY);
+            const cb = getCardCheckbox(hitEl);
+            if (cb && cb.checked !== dragTargetState) {
+                cb.checked = dragTargetState;
+            }
+        }
+    });
+
+    const finishDrag = () => {
+        if (!isDragging) return;
+        isDragging = false;
+        stopAutoScroll();
+        if (marqueeEl) {
+            marqueeEl.classList.add('hidden');
+        }
+        preDragStates.clear();
+    };
+
+    window.addEventListener('pointerup', finishDrag);
+    window.addEventListener('pointercancel', finishDrag);
+    window.addEventListener('blur', finishDrag);
+}
+
 // Show/Hide Loading Overlay
 function showLoading(show, message = 'Processing...') {
     const overlay = document.getElementById('loading-overlay');
@@ -197,7 +415,7 @@ async function performSearch() {
     try {
         const response = await fetch('/api/search', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getSubdomainRequestHeaders(),
             body: JSON.stringify({ query: query })
         });
         
@@ -278,6 +496,8 @@ function renderSearchResults(results, source = 'search') {
                     <div class="result-meta">
                         <span class="badge">${result.subdomain}</span>
                         ${result.episodes_count ? `<span class="badge badge-episodes"><i class="fa-solid fa-video"></i> ${result.episodes_count} EPs</span>` : ''}
+                        ${typeof result.free_episodes_count === 'number' && result.subdomain === 'toonspace' ? `<span class="badge badge-tier-free">${result.free_episodes_count} Free</span>` : ''}
+                        ${typeof result.premium_episodes_count === 'number' && result.premium_episodes_count > 0 ? `<span class="badge badge-tier-premium">${result.premium_episodes_count} Premium</span>` : ''}
                         ${result.url ? `<span class="result-url-preview text-muted" title="${result.url}">${result.url}</span>` : ''}
                     </div>
                 </div>
@@ -313,7 +533,7 @@ async function downloadAllFromCard(result, btn) {
     try {
         const parseRes = await fetch('/api/parse', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getSubdomainRequestHeaders(result.subdomain),
             body: JSON.stringify({
                 subdomain: result.subdomain,
                 id: result.id,
@@ -331,13 +551,16 @@ async function downloadAllFromCard(result, btn) {
         
         let episodes = [];
         if (data.episodes && data.episodes.length > 0) {
-            episodes = data.episodes.map(e => parseInt(e.ep)).filter(n => !isNaN(n)).sort((a, b) => a - b);
+            episodes = data.episodes
+                .map(e => parseInt(e.ep))
+                .filter(n => !isNaN(n))
+                .sort((a, b) => a - b);
         } else if (result.episodes_count) {
             episodes = Array.from({ length: result.episodes_count }, (_, i) => i + 1);
         }
         
         if (episodes.length === 0) {
-            throw new Error('No episodes found for this show.');
+            throw new Error('No episodes found for this series.');
         }
         
         btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Queuing (${episodes.length})...`;
@@ -367,7 +590,7 @@ async function downloadAllFromCard(result, btn) {
         
         const dlRes = await fetch('/api/download', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getDownloadRequestHeaders(result.subdomain),
             body: JSON.stringify(payload)
         });
         
@@ -401,7 +624,7 @@ async function loadShowDetails(subdomain, id, slug, provider) {
     try {
         const response = await fetch('/api/parse', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getSubdomainRequestHeaders(subdomain),
             body: JSON.stringify({ subdomain: subdomain, id: id, slug: slug, provider: provider })
         });
         
@@ -427,11 +650,31 @@ async function loadShowDetails(subdomain, id, slug, provider) {
         // Render Details
         const titleEl = document.getElementById('show-title');
         const badgeEl = document.getElementById('show-badge');
+        const freeBadgeEl = document.getElementById('show-free-badge');
+        const premBadgeEl = document.getElementById('show-premium-badge');
         const descEl = document.getElementById('show-description');
         const coverEl = document.getElementById('show-cover');
 
         if (titleEl) titleEl.innerText = data.title;
         if (badgeEl) badgeEl.innerText = subdomain;
+        if (freeBadgeEl && premBadgeEl) {
+            const hasTierInfo = Array.isArray(data.episodes) && data.episodes.some(e => e.access_tier || e.accessTier);
+            if (hasTierInfo) {
+                const freeCnt = data.episodes.filter(e => e.is_free === true || e.access_tier === 'free' || e.accessTier === 'Free').length;
+                const premCnt = data.episodes.filter(e => e.is_premium === true || e.access_tier === 'premium' || e.accessTier === 'Premium').length;
+                freeBadgeEl.innerText = `${freeCnt} FREE`;
+                freeBadgeEl.classList.remove('hidden');
+                if (premCnt > 0) {
+                    premBadgeEl.innerText = `${premCnt} PREMIUM`;
+                    premBadgeEl.classList.remove('hidden');
+                } else {
+                    premBadgeEl.classList.add('hidden');
+                }
+            } else {
+                freeBadgeEl.classList.add('hidden');
+                premBadgeEl.classList.add('hidden');
+            }
+        }
         if (descEl) descEl.innerText = data.description || 'No description available.';
         
         if (coverEl) {
@@ -458,10 +701,34 @@ async function loadShowDetails(subdomain, id, slug, provider) {
             if (data.episodes && data.episodes.length > 0) {
                 data.episodes.forEach(ep => {
                     const epCard = document.createElement('div');
-                    epCard.className = 'ep-checkbox-card';
+                    const tierRaw = (ep.access_tier || ep.accessTier || '').toString().toLowerCase();
+                    const isPremium = ep.is_premium === true || tierRaw === 'premium';
+                    const isFree = ep.is_free === true || tierRaw === 'free';
+                    epCard.className = `ep-checkbox-card${isPremium ? ' ep-tier-premium-card' : ''}`;
+
+                    let tierBadgeHtml = '';
+                    if (isFree) {
+                        tierBadgeHtml = `<span class="ep-tier-badge tier-free">Free</span>`;
+                    } else if (isPremium) {
+                        tierBadgeHtml = `<span class="ep-tier-badge tier-premium">Premium</span>`;
+                    }
+
+                    const tooltipParts = [];
+                    if (ep.title) tooltipParts.push(ep.title);
+                    if (isPremium) tooltipParts.push(`Premium (${ep.coin_cost || 7} coins)`);
+                    else if (isFree) tooltipParts.push('Free Episode');
+                    if (ep.media_available === false) tooltipParts.push('Media URL unavailable');
+                    if (ep.released_at) tooltipParts.push(`Released: ${String(ep.released_at).slice(0, 10)}`);
+                    if (tooltipParts.length) epCard.title = tooltipParts.join(' • ');
+
+                    const precheck = (data.selected_episode_index && Number(data.selected_episode_index) === Number(ep.ep)) ? 'checked' : '';
+
                     epCard.innerHTML = `
-                        <input type="checkbox" class="ep-checkbox" id="ep-${ep.ep}" value="${ep.ep}">
-                        <label class="ep-label" for="ep-${ep.ep}">${ep.ep}</label>
+                        <input type="checkbox" class="ep-checkbox" id="ep-${ep.ep}" value="${ep.ep}" ${precheck}>
+                        <div class="ep-label">
+                            <span>${ep.ep}</span>
+                            ${tierBadgeHtml}
+                        </div>
                     `;
                     gridEl.appendChild(epCard);
                 });
@@ -508,7 +775,7 @@ async function retryErrorDownloads() {
         try {
             await fetch('/api/download', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: getDownloadRequestHeaders(job.subdomain),
                 body: JSON.stringify({
                     id: job.show_id,
                     subdomain: job.subdomain,
@@ -553,22 +820,18 @@ async function clearAllDownloads() {
     }
 }
 
-// Queue Downloads
-async function startSelectedDownloads() {
+// Queue Downloads (never silently skips selected episodes)
+async function enqueueEpisodesList(episodes) {
     if (!currentSubdomain || !currentId) {
         logToConsole('No drama selected.', 'warning');
         return;
     }
-    
-    const checkedBoxes = document.querySelectorAll('.ep-checkbox:checked');
-    if (checkedBoxes.length === 0) {
+    if (!episodes || episodes.length === 0) {
         logToConsole('Please select at least one episode to download.', 'warning');
         return;
     }
-    
-    const episodes = Array.from(checkedBoxes).map(cb => parseInt(cb.value)).sort((a, b) => a - b);
-    logToConsole(`Enqueuing download for ${episodes.length} episode(s)...`, 'info');
-    
+    const sortedEps = episodes.map(n => parseInt(n, 10)).filter(n => !isNaN(n)).sort((a, b) => a - b);
+    logToConsole(`Enqueuing download for ${sortedEps.length} episode(s)...`, 'info');
     try {
         const payload = {
             subdomain: currentSubdomain,
@@ -579,30 +842,40 @@ async function startSelectedDownloads() {
             original_title: currentOriginalTitle,
             description: currentDescription,
             cover: currentCover || '',
-            episodes: episodes
+            episodes: sortedEps
         };
-        
         const proxyEnabledEl = document.getElementById('enable-proxy');
         const proxyUrlEl = document.getElementById('proxy-url');
         if (proxyEnabledEl && proxyEnabledEl.checked && proxyUrlEl && proxyUrlEl.value.trim() !== '') {
             payload.proxy = proxyUrlEl.value.trim();
         }
-
         const response = await fetch('/api/download', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: getDownloadRequestHeaders(currentSubdomain),
             body: JSON.stringify(payload)
         });
-        
         if (!response.ok) {
             const err = await response.json();
             throw new Error(err.detail || 'Download request failed.');
         }
-        
-        logToConsole(`Successfully enqueued ${episodes.length} episode(s) for download.`, 'success');
+        logToConsole(`Successfully enqueued ${sortedEps.length} episode(s) for download.`, 'success');
     } catch (e) {
         logToConsole(`Download error: ${e.message}`, 'error');
     }
+}
+
+async function startSelectedDownloads() {
+    if (!currentSubdomain || !currentId) {
+        logToConsole('No drama selected.', 'warning');
+        return;
+    }
+    const checkedBoxes = document.querySelectorAll('.ep-checkbox:checked');
+    if (checkedBoxes.length === 0) {
+        logToConsole('Please select at least one episode to download.', 'warning');
+        return;
+    }
+    const episodes = Array.from(checkedBoxes).map(cb => parseInt(cb.value, 10));
+    await enqueueEpisodesList(episodes);
 }
 
 // WebSocket Connection Management
@@ -619,6 +892,7 @@ function connectWebSocket() {
         if (indicator) indicator.className = 'status-indicator connected';
         if (label) label.innerText = 'Connected';
         logToConsole('Status connection established.', 'success');
+        syncSavedCookiesToBackend();
     };
     
     ws.onclose = () => {
@@ -654,11 +928,14 @@ function connectWebSocket() {
                 activeDownloadsState[msg.job_id] = msg.data;
                 
                 // Print progress changes to UI console log
-                if (prevStatus !== msg.data.status || msg.data.status === 'completed' || msg.data.status === 'failed') {
+                if (prevStatus !== msg.data.status || msg.data.status === 'completed' || msg.data.status === 'failed' || msg.data.status === 'cancelled') {
                     if (msg.data.status === 'completed') {
                         logToConsole(`[EP ${msg.data.episode}] ${msg.data.message}`, 'success');
                     } else if (msg.data.status === 'failed') {
-                        logToConsole(`[EP ${msg.data.episode}] Download failed: ${msg.data.message}`, 'error');
+                        const diag = msg.data.http_status ? ` (HTTP ${msg.data.http_status})` : '';
+                        logToConsole(`[EP ${msg.data.episode}] ${msg.data.message}${diag}`, 'error');
+                    } else if (msg.data.status === 'cancelled') {
+                        logToConsole(`[EP ${msg.data.episode}] Cancelled`, 'warning');
                     } else {
                         logToConsole(`[EP ${msg.data.episode}] status changed to: ${msg.data.status}`, 'info');
                     }
@@ -732,9 +1009,12 @@ function getMoviesFromState() {
         if (job.status === 'completed') {
             m.done++;
             m.sumProgress += 100;
-        } else if (job.status === 'failed' || job.status === 'error') {
+        } else if (job.status === 'failed' || job.status === 'error' || job.status === 'cancelled') {
             m.error++;
             m.sumProgress += (job.progress || 0);
+            if (job.message && !m.lastErrorMessage) {
+                m.lastErrorMessage = `EP ${job.episode}: ${job.message}`;
+            }
         } else if (job.status === 'downloading') {
             m.downloading++;
             m.sumProgress += (job.progress || 0);
@@ -814,8 +1094,10 @@ function createOrUpdateMovieCard(m, listEl) {
     
     let msgText = m.activeMessage;
     if (!msgText) {
-        if (m.done === m.total) {
-            msgText = `All ${m.total} episodes downloaded`;
+        if (m.done === m.total && m.total > 0) {
+            msgText = 'Completed';
+        } else if (m.lastErrorMessage && m.downloading === 0 && m.loading === 0) {
+            msgText = m.lastErrorMessage;
         } else {
             msgText = `${m.done}/${m.total} episodes completed`;
         }
@@ -972,7 +1254,8 @@ function initCookiesSettings() {
     if (btnOpenSelected && selectSub) {
         btnOpenSelected.addEventListener('click', () => {
             const sub = selectSub.value;
-            window.open(`https://${sub}.dramafren.org`, '_blank');
+            const targetOrigin = sub === 'toonspace' ? 'https://toon.space' : `https://${sub}.dramafren.org`;
+            window.open(targetOrigin, '_blank');
         });
     }
 
@@ -1001,13 +1284,20 @@ function initCookiesSettings() {
             savedUA = navigator.userAgent;
         }
         
-        textareaCookie.value = savedCookie || 'cf_clearance=';
+        if (sub === 'toonspace') {
+            textareaCookie.placeholder = "Bearer eyJ... or localStorage.getItem('CapacitorStorage._ts_token') or _ts_token=...";
+            textareaCookie.value = savedCookie || '';
+        } else {
+            textareaCookie.placeholder = 'cf_clearance=xxxxxx; ...';
+            textareaCookie.value = savedCookie || 'cf_clearance=';
+        }
         inputUA.value = savedUA;
         
         const guideLink = document.getElementById('cookie-guide-link');
+        const domainHost = sub === 'toonspace' ? 'toon.space' : `${sub}.dramafren.org`;
         if (guideLink) {
-            guideLink.href = `https://${sub}.dramafren.org`;
-            guideLink.innerText = `${sub}.dramafren.org`;
+            guideLink.href = `https://${domainHost}`;
+            guideLink.innerText = domainHost;
         }
     }
     
@@ -1067,28 +1357,7 @@ function initCookiesSettings() {
     }
     
     // Sync saved cookies on load if any
-    if (selectSub) {
-        const subdomainsList = Array.from(selectSub.options).map(opt => opt.value);
-        subdomainsList.forEach(async (sub) => {
-            const cookieVal = localStorage.getItem(`df_cookie_${sub}`);
-            const uaVal = localStorage.getItem(`df_ua_${sub}`);
-            if (cookieVal) {
-                try {
-                    await fetch('/api/cookies', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            subdomain: sub,
-                            cookie: cookieVal,
-                            user_agent: uaVal || null
-                        })
-                    });
-                } catch (e) {
-                    console.error(`Error syncing cookies for ${sub}:`, e);
-                }
-            }
-        });
-    }
+    syncSavedCookiesToBackend();
 }
 
 // AI Pipeline Settings Modal
@@ -1117,7 +1386,7 @@ if (closeSettingsBtn && settingsModal) {
 }
 
 if (saveSettingsBtn && settingsModal) {
-    saveSettingsBtn.addEventListener('click', () => {
+    saveSettingsBtn.addEventListener('click', async () => {
         const keyInput = document.getElementById('geminiKey');
         const gemini_key = keyInput ? keyInput.value.trim() : '';
         fetch('/api/settings', {
@@ -1126,9 +1395,9 @@ if (saveSettingsBtn && settingsModal) {
             body: JSON.stringify({ gemini_key })
         }).then(() => {
             settingsModal.classList.remove('active');
-            logToConsole('AI Settings updated successfully.', 'success');
+            logToConsole('Settings updated successfully.', 'success');
         }).catch(err => {
-            logToConsole(`Failed to save AI settings: ${err.message}`, 'error');
+            logToConsole(`Failed to save settings: ${err.message}`, 'error');
         });
     });
 }

@@ -1,6 +1,7 @@
 {
-  "version": "18.3.0(Fix 30s)",
+  "version": "18.4.0",
   "manifest_url": "https://raw.githubusercontent.com/dylyden/download-short-film/main/version.json",
-  "updated_at": "2026-12-05 10:46:34",
-  "changelog": "Fix 30s Stuck"
+  "download_url": "https://github.com/dylyden/download-short-film/archive/refs/heads/main.zip",
+  "updated_at": "2026-12-05 11:09:14",
+  "changelog": "Bug fixes and extractor updates"
 }

@@ -391,7 +391,7 @@ app.mount("/static", StaticFiles(directory=BASE_DIR), name="static")
 # ==============================================================================
 # SELF-UPDATE ENGINE & VERSION MANAGEMENT
 # ==============================================================================
-APP_VERSION = "18.2.0"
+APP_VERSION = "18.4.0"
 VERSION_FILE = os.path.join(BASE_DIR, "version.json")
 DEFAULT_UPDATE_MANIFEST_URL = os.environ.get(
     "UPDATE_MANIFEST_URL",
@@ -420,11 +420,23 @@ def get_local_version_info() -> dict:
     return info
 
 def parse_semver_tuple(v_str: str) -> tuple:
-    cleaned = re.sub(r'[^0-9.]', '', str(v_str or "0.0.0"))
+    m = re.search(r'(\d+(?:\.\d+)*)', str(v_str or "0.0.0"))
+    cleaned = m.group(1) if m else "0.0.0"
     parts = [int(p) for p in cleaned.split('.') if p.isdigit()]
     while len(parts) < 3:
         parts.append(0)
     return tuple(parts[:4])
+
+def _infer_github_archive_url(url_str: str) -> str:
+    raw_m = re.match(r'^https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/', str(url_str or "").strip())
+    if raw_m:
+        owner, repo, branch = raw_m.group(1), raw_m.group(2), raw_m.group(3)
+        return f"https://github.com/{owner}/{repo}/archive/refs/heads/{branch}.zip"
+    gh_m = re.match(r'^https?://github\.com/([^/]+)/([^/]+?)(?:\.git|/.*)?$', str(url_str or "").strip())
+    if gh_m:
+        owner, repo = gh_m.group(1), gh_m.group(2)
+        return f"https://github.com/{owner}/{repo}/archive/refs/heads/main.zip"
+    return ""
 
 def rebuild_local_app_zip():
     import zipfile
@@ -452,7 +464,14 @@ def rebuild_local_app_zip():
         if has_hg5:
             py_compile.compile(hg5_src, cfile=tmp_hg5_pyc, doraise=True)
         with zipfile.ZipFile(zip_path, 'r') as zin:
-            items = [(item, zin.read(item.filename)) for item in zin.infolist() if item.filename not in ('server.pyc', 'toonspace_provider.pyc', 'meta_ads_provider.pyc', 'hongguo_v5_provider.pyc', 'license_manager.pyc')]
+            retained_skip = {'server.pyc', 'license_manager.pyc'}
+            if has_ts and os.path.exists(tmp_ts_pyc):
+                retained_skip.add('toonspace_provider.pyc')
+            if has_meta and os.path.exists(tmp_meta_pyc):
+                retained_skip.add('meta_ads_provider.pyc')
+            if has_hg5 and os.path.exists(tmp_hg5_pyc):
+                retained_skip.add('hongguo_v5_provider.pyc')
+            items = [(item, zin.read(item.filename)) for item in zin.infolist() if item.filename not in retained_skip]
         with open(tmp_pyc, 'rb') as pf:
             server_pyc_bytes = pf.read()
         ts_pyc_bytes = None
@@ -575,6 +594,8 @@ async def check_for_updates(req: UpdateCheckRequest):
         latest_ver = str(remote_data.get("version") or remote_data.get("tag_name") or current_ver).lstrip('vV')
         download_url = str(remote_data.get("download_url") or remote_data.get("zipball_url") or "")
         files_map = remote_data.get("files") if isinstance(remote_data.get("files"), dict) else {}
+        if not download_url and not files_map:
+            download_url = _infer_github_archive_url(check_url) or _infer_github_archive_url(manifest_url)
         changelog = str(remote_data.get("changelog") or remote_data.get("body") or "Bug fixes, extractor patches, and performance improvements.")
         has_update = parse_semver_tuple(latest_ver) > parse_semver_tuple(current_ver)
         return {
@@ -644,8 +665,12 @@ async def apply_system_update(req: ApplyUpdateRequest):
                 zip_download_url = str(mdata.get("download_url") or "")
                 if isinstance(mdata.get("files"), dict):
                     files_to_fetch = mdata["files"]
+                if not zip_download_url and not files_to_fetch:
+                    zip_download_url = _infer_github_archive_url(check_url) or _infer_github_archive_url(manifest_url)
         except Exception as e:
             steps_log.append(f"Remote manifest skipped: {e}")
+            if not zip_download_url and not files_to_fetch:
+                zip_download_url = _infer_github_archive_url(check_url) or _infer_github_archive_url(manifest_url)
 
     PROTECTED_NAMES = {".env", "downloads", "thumbnails", "python311", "flaresolverr_bin", "server.log"}
 

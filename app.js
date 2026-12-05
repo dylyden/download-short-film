@@ -715,6 +715,11 @@ async function loadShowDetails(subdomain, id, slug, provider) {
 
                     const tooltipParts = [];
                     if (ep.title) tooltipParts.push(ep.title);
+                    if (typeof ep.duration === 'number' && ep.duration > 0) {
+                        const mins = Math.floor(ep.duration / 60);
+                        const secs = String(Math.round(ep.duration % 60)).padStart(2, '0');
+                        tooltipParts.push(`Duration: ${mins}:${secs}`);
+                    }
                     if (isPremium) tooltipParts.push(`Premium (${ep.coin_cost || 7} coins)`);
                     else if (isFree) tooltipParts.push('Free Episode');
                     if (ep.media_available === false) tooltipParts.push('Media URL unavailable');

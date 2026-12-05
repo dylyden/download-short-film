@@ -17,6 +17,9 @@ else:
 
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
+_app_zip_path = os.path.join(BASE_DIR, "app.zip")
+if os.path.exists(_app_zip_path) and _app_zip_path not in sys.path:
+    sys.path.append(_app_zip_path)
 
 _log_file = os.path.join(BASE_DIR, "server.log")
 if sys.stdout is None:
@@ -896,11 +899,55 @@ def extract_url_from_text(text: str) -> str:
         return match.group(0)
     return text.strip()
 
+def _generate_shortlink_homoglyph_candidates(url: str) -> list[str]:
+    """
+    Generates bounded single-character confusable candidates (l <-> I, 0 <-> O)
+    for /s/<token> shortlinks when an OCR/font-transcribed link returns 404.
+    """
+    m = re.match(
+        r'^(https?://(?:[a-z0-9-]+\.)?(?:novelquickapp\.com|changdunovel\.com|fqnovel\.com)/s/)([A-Za-z0-9_-]+)(/?.*)$',
+        url.strip(),
+        re.IGNORECASE,
+    )
+    if not m:
+        return []
+    prefix, token, suffix = m.group(1), m.group(2), m.group(3)
+    swaps = {"l": "I", "I": "l", "0": "O", "O": "0"}
+    candidates = []
+    for idx, ch in enumerate(token):
+        if ch in swaps:
+            cand_tok = token[:idx] + swaps[ch] + token[idx + 1:]
+            candidates.append(f"{prefix}{cand_tok}{suffix}")
+            if len(candidates) >= 12:
+                break
+    return candidates
+
+def _response_is_shortlink_not_found(status_code: int, body_text: str) -> bool:
+    if status_code in (404, 410):
+        return True
+    stripped = (body_text or "").strip()
+    if len(stripped) < 256 and '"404 not found"' in stripped.lower():
+        return True
+    return False
+
 def resolve_redirected_url(url: str) -> str:
+    ua_headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
+    }
     try:
-        r = requests.get(url, allow_redirects=True, headers={
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
-        }, timeout=15)
+        r = requests.get(url, allow_redirects=True, impersonate="chrome", headers=ua_headers, timeout=15)
+        if r.url.rstrip("/") == url.strip().rstrip("/") and _response_is_shortlink_not_found(r.status_code, r.text):
+            sess = get_shared_session()
+            for cand_url in _generate_shortlink_homoglyph_candidates(url):
+                try:
+                    probe = sess.get(cand_url, headers=ua_headers, allow_redirects=False, timeout=6)
+                    if probe.status_code in (301, 302, 303, 307, 308) and probe.headers.get("Location"):
+                        resolved = requests.get(cand_url, allow_redirects=True, impersonate="chrome", headers=ua_headers, timeout=15)
+                        if not _response_is_shortlink_not_found(resolved.status_code, resolved.text):
+                            print(f"[Fanqie] Shortlink homoglyph disambiguated: {url} -> {cand_url} -> {resolved.url[:120]}")
+                            return resolved.url
+                except Exception:
+                    continue
         return r.url
     except Exception as e:
         print(f"Failed to resolve Fanqie redirect for {url}: {e}")
@@ -911,9 +958,75 @@ FANQIE_STREAM_CACHE = {}
 IMAGE_CACHE = {}
 QQVIDEO_ITEM_CACHE = {}
 
+def _is_truncated_preview_url(url: str) -> bool:
+    """
+    Detects pre-clipped 30-second share preview URLs (e.g. v3-vshare.fqnovel.com /
+    v3-share.qznovel.com with &start=0&end=30&tuola=mp4).
+    """
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        parsed = urlparse(url)
+        q = parse_qs(parsed.query)
+        if "end" in q:
+            end_val = str(q["end"][0]).strip()
+            if end_val.isdigit() and int(end_val) <= 45:
+                return True
+        host_low = parsed.netloc.lower()
+        if ("vshare.fqnovel.com" in host_low or "v3-share.qznovel.com" in host_low) and "tuola=mp4" in url.lower() and "end=" in url.lower():
+            return True
+    except Exception:
+        pass
+    return False
+
+def _extract_stream_expiry(url: str, explicit_expire: int = 0) -> int:
+    if explicit_expire and int(explicit_expire) > 0:
+        return int(explicit_expire)
+    if not url:
+        return 0
+    try:
+        parsed = urlparse(url)
+        q = parse_qs(parsed.query)
+        for key in ("x-expires", "expires", "expire", "wsTime"):
+            if key in q and str(q[key][0]).isdigit():
+                return int(q[key][0])
+        m_hex = re.search(r'/[0-9a-f]{32}/([0-9a-f]{8})/', parsed.path, re.IGNORECASE)
+        if m_hex:
+            return int(m_hex.group(1), 16)
+    except Exception:
+        pass
+    return 0
+
+def _get_cached_fanqie_stream(cache_key: str) -> str:
+    entry = FANQIE_STREAM_CACHE.get(cache_key)
+    if not entry:
+        return ""
+    if isinstance(entry, dict):
+        u = str(entry.get("url") or "")
+        exp = int(entry.get("expires_at") or 0)
+    else:
+        u = str(entry)
+        exp = _extract_stream_expiry(u)
+    if not u or _is_truncated_preview_url(u):
+        FANQIE_STREAM_CACHE.pop(cache_key, None)
+        return ""
+    if exp > 0 and (time.time() + 120) >= exp:
+        FANQIE_STREAM_CACHE.pop(cache_key, None)
+        return ""
+    return u
+
+def _set_cached_fanqie_stream(cache_key: str, url: str, explicit_expire: int = 0) -> None:
+    if not url or _is_truncated_preview_url(url):
+        return
+    FANQIE_STREAM_CACHE[cache_key] = {
+        "url": url,
+        "expires_at": _extract_stream_expiry(url, explicit_expire),
+    }
+
 def fetch_fanqie_item_data(target_url: str):
     """
-    Extracts video metadata, title, cover, episode items, and play URL for Fanqie/Douyin/Changdu.
+    Extracts video metadata, title, cover, episode items, durations, and full episode IDs
+    for Fanqie / Hongguo / Changdu / NovelQuickApp / Douyin links.
     """
     clean_url = extract_url_from_text(target_url)
     if clean_url in FANQIE_ITEM_CACHE:
@@ -935,8 +1048,11 @@ def fetch_fanqie_item_data(target_url: str):
     }
     
     try:
-        r = requests.get(final_url, headers=headers, timeout=20)
+        r = requests.get(final_url, impersonate="chrome", headers=headers, timeout=20)
         html = r.text
+        if _response_is_shortlink_not_found(r.status_code, html):
+            print(f"[Fanqie] Target link returned 404 Not Found: {final_url}")
+            return None
         
         # 1. Try to find item_id from URL path or query params
         item_id_match = re.search(r'/(?:video|note|page|item)/(\d+)', final_url)
@@ -957,17 +1073,26 @@ def fetch_fanqie_item_data(target_url: str):
         video_play_url = ""
         chapter_ids = []
         series_id = ""
+        shared_vid = ""
+
+        parsed_final_qs = parse_qs(urlparse(final_url).query)
+        if parsed_final_qs.get("vid"):
+            shared_vid = str(parsed_final_qs["vid"][0]).strip()
+        if parsed_final_qs.get("video_series_id"):
+            series_id = str(parsed_final_qs["video_series_id"][0]).strip()
+        elif parsed_final_qs.get("video_id"):
+            series_id = str(parsed_final_qs["video_id"][0]).strip()
         
         # Check window._ROUTER_DATA (Fanqie / Changdu web novel and animation layout)
-        if "window._ROUTER_DATA" in html:
+        if "_ROUTER_DATA" in html:
             try:
-                idx = html.find("window._ROUTER_DATA = ")
+                idx = html.find("_ROUTER_DATA = ")
                 if idx != -1:
-                    json_str = html[idx + len("window._ROUTER_DATA = "):]
+                    json_str = html[idx + len("_ROUTER_DATA = "):]
                     dec = json.JSONDecoder()
                     data, _ = dec.raw_decode(json_str)
                     loader_data = data.get("loaderData", {})
-                    page = next((v["pageData"] for k, v in loader_data.items() if isinstance(v, dict) and "pageData" in v), {})
+                    page = next((v["pageData"] for k, v in loader_data.items() if isinstance(v, dict) and "pageData" in v and isinstance(v["pageData"], dict) and v["pageData"]), {})
                     series_data = page.get("series_data", {})
                     if series_data.get("title"):
                         title = series_data["title"]
@@ -975,16 +1100,18 @@ def fetch_fanqie_item_data(target_url: str):
                         cover = series_data["series_cover"]
                     if series_data.get("series_intro"):
                         desc = series_data["series_intro"]
-                    if series_data.get("play_url"):
+                    if series_data.get("play_url") and not _is_truncated_preview_url(series_data["play_url"]):
                         video_play_url = series_data["play_url"]
-                    if series_data.get("series_id"):
+                    if series_data.get("series_id") and not series_id:
                         series_id = str(series_data["series_id"])
                     
                     # SchemeParams fallback for series_id and vid
                     link_params = page.get("linkParams", {})
                     scheme_params = link_params.get("schemeParams", {})
                     if not series_id:
-                        series_id = str(scheme_params.get("video_id") or scheme_params.get("video_series_id") or scheme_params.get("vid") or "")
+                        series_id = str(scheme_params.get("video_id") or scheme_params.get("video_series_id") or "")
+                    if not shared_vid and scheme_params.get("vid"):
+                        shared_vid = str(scheme_params.get("vid")).strip()
                     
                     raw_chaps = page.get("chapter_ids", [])
                     if raw_chaps:
@@ -1011,7 +1138,7 @@ def fetch_fanqie_item_data(target_url: str):
                             cover = s_data["series_cover"]
                         if s_data.get("series_intro") and not desc:
                             desc = s_data["series_intro"]
-                        if s_data.get("play_url") and not video_play_url:
+                        if s_data.get("play_url") and not video_play_url and not _is_truncated_preview_url(s_data["play_url"]):
                             video_play_url = s_data["play_url"]
                         if s_data.get("series_id") and not series_id:
                             series_id = str(s_data["series_id"])
@@ -1023,8 +1150,27 @@ def fetch_fanqie_item_data(target_url: str):
                         link_params = p_data.get("linkParams", {})
                         scheme_params = link_params.get("schemeParams", {})
                         if not series_id:
-                            series_id = str(scheme_params.get("video_id") or scheme_params.get("video_series_id") or scheme_params.get("vid") or "")
-            except Exception as ex:
+                            series_id = str(scheme_params.get("video_id") or scheme_params.get("video_series_id") or "")
+                        if not shared_vid and scheme_params.get("vid"):
+                            shared_vid = str(scheme_params.get("vid")).strip()
+                        if not shared_vid and p_data.get("used_chapter_id"):
+                            shared_vid = str(p_data["used_chapter_id"]).strip()
+            except Exception:
+                pass
+
+        # Check window._SSR_DATA (novelquickapp / video-animation-share SSR context)
+        if "window._SSR_DATA" in html:
+            try:
+                m_ssr = re.search(r'window\._SSR_DATA\s*=\s*(\{.*?\});</script>', html, re.DOTALL)
+                if m_ssr:
+                    ssr_obj = json.loads(m_ssr.group(1))
+                    ssr_q = ssr_obj.get("context", {}).get("request", {}).get("query", {})
+                    if isinstance(ssr_q, dict):
+                        if not series_id and (ssr_q.get("video_series_id") or ssr_q.get("video_id")):
+                            series_id = str(ssr_q.get("video_series_id") or ssr_q.get("video_id")).strip()
+                        if not shared_vid and ssr_q.get("vid"):
+                            shared_vid = str(ssr_q["vid"]).strip()
+            except Exception:
                 pass
 
 
@@ -1098,8 +1244,8 @@ def fetch_fanqie_item_data(target_url: str):
                 if found_urls:
                     video_play_url = found_urls[0].replace("playwm", "play")
                 
-        # Strategy B: Try Direct Douyin Aweme API with item_id if video URL not found in HTML
-        if not video_play_url and item_id and item_id.isdigit():
+        # Strategy B: Try Direct Douyin Aweme API with item_id if video URL not found in HTML (Douyin links only)
+        if not video_play_url and not series_id and not chapter_ids and item_id and item_id.isdigit() and ("douyin.com" in final_url or "iesdouyin.com" in final_url):
             api_url = f"https://www.iesdouyin.com/web/api/v2/aweme/iteminfo/?item_ids={item_id}"
             try:
                 api_r = requests.get(api_url, headers=headers, timeout=10)
@@ -1116,97 +1262,93 @@ def fetch_fanqie_item_data(target_url: str):
             except Exception as e:
                 print(f"Douyin iteminfo API fallback failed for {item_id}: {e}")
 
-        # Strategy C: Check video tags or m3u8/mp4 URLs in raw HTML
+        # Strategy C: Check video tags or m3u8/mp4 URLs in raw HTML (excluding 30s share previews)
         if not video_play_url:
             m_mp4 = re.search(r'https?://[^\s"\']+\.mp4[^\s"\']*', html)
-            if m_mp4:
+            if m_mp4 and not _is_truncated_preview_url(m_mp4.group(0)):
                 video_play_url = m_mp4.group(0)
             else:
                 m_m3u8 = re.search(r'https?://[^\s"\']+\.m3u8[^\s"\']*', html)
-                if m_m3u8:
+                if m_m3u8 and not _is_truncated_preview_url(m_m3u8.group(0)):
                     video_play_url = m_m3u8.group(0)
+        if video_play_url and _is_truncated_preview_url(video_play_url):
+            video_play_url = ""
 
-        # --- NEW CODE: Fetch actual high-quality poster for short dramas via local signer ---
-        if series_id:
+        # Authoritative full-series catalog & episode durations via signed video_detail/v1 API
+        detail_episodes_meta = []
+        if series_id and str(series_id).isdigit():
             try:
-                import json as std_json
-                import requests as std_requests
-                AID = "1967"
-                d_params = (
-                    f"iid=885566277457258"
-                    f"&device_id=885566277453162"
-                    f"&ac=wifi&channel=43536163a&aid={AID}&app_name=novelapp"
-                    f"&version_code=73532&version_name=7.3.5.32&device_platform=android"
-                    f"&os=android&device_type=SM-F956B&device_brand=Samsung"
-                    f"&language=en&os_api=32&os_version=12"
-                )
-                payload_dict = {
-                    "biz_param": {
-                        "detail_page_version": 1,
-                        "disable_digg_stat": False,
-                        "disable_video_relate_book": False,
-                        "need_all_video_definition": False,
-                        "need_mp4_align": False,
-                        "screen_width_px": "900",
-                        "source": 5,
-                        "use_os_player": False,
-                        "use_server_dns": False,
-                        "video_id_type": 1
-                    },
-                    "series_id": str(series_id)
-                }
-                payload_str = std_json.dumps(payload_dict)
-                sigs = generate_bytedance_signatures(d_params, int(AID), data=payload_str)
-                
-                if sigs:
-                    detail_api = f"https://api5-normal-sinfonlineb.fqnovel.com/novel/player/video_detail/v1/?{d_params}"
-                    headers_auth = {
-                        'User-Agent': 'com.dragon.read/73532 (Linux; U; Android 12; en_US; SM-F956B; Build/V417IR;tt-ok/3.12.13.20)',
-                        'Accept': 'application/json',
-                        'Content-Type': 'application/json; charset=utf-8',
-                        'x-argus': sigs.get('x-argus', ''),
-                        'x-gorgon': sigs.get('x-gorgon', ''),
-                        'x-ladon': sigs.get('x-ladon', ''),
-                        'x-khronos': sigs.get('x-khronos', ''),
-                        'x-ss-req-ticket': sigs.get('x-ss-req-ticket', ''),
-                        'x-ss-stub': sigs.get('x-ss-stub', '')
-                    }
-                    d_resp = std_requests.post(detail_api, headers=headers_auth, data=payload_str, timeout=10)
-                    if d_resp.status_code == 200:
-                        v_data = d_resp.json().get("data", {}).get("video_data", {})
-                        if v_data.get("series_cover"):
-                            cover = v_data["series_cover"]
-                        if title == "Fanqie Short Drama" and v_data.get("title"):
-                            title = v_data["title"]
-                        elif v_data.get("series_title"):
-                            title = v_data["series_title"]
-                        if not desc and v_data.get("series_intro"):
-                            desc = v_data["series_intro"]
-                        if not chapter_ids and v_data.get("video_list"):
-                            chapter_ids = [str(item["vid"]) for item in v_data["video_list"] if item.get("vid")]
+                v_data = fetch_full_series_detail(str(series_id), generate_bytedance_signatures, get_shared_session())
+                if v_data:
+                    if v_data.get("series_cover"):
+                        cover = v_data["series_cover"]
+                    if v_data.get("series_title"):
+                        title = v_data["series_title"]
+                    elif title == "Fanqie Short Drama" and v_data.get("title"):
+                        title = v_data["title"]
+                    if not desc and (v_data.get("series_intro") or v_data.get("description")):
+                        desc = v_data.get("series_intro") or v_data.get("description") or ""
+                    raw_vlist = list(v_data.get("video_list") or [])
+                    if raw_vlist:
+                        raw_vlist.sort(
+                            key=lambda item: int(item.get("vid_index") or item.get("episode_index") or 0)
+                            if str(item.get("vid_index") or item.get("episode_index") or "").isdigit()
+                            else 0
+                        )
+                        for idx, item in enumerate(raw_vlist, start=1):
+                            vid_val = str(item.get("vid") or "").strip()
+                            if not vid_val:
+                                continue
+                            ep_num = (
+                                int(item.get("vid_index"))
+                                if str(item.get("vid_index") or "").isdigit() and int(item.get("vid_index")) > 0
+                                else idx
+                            )
+                            detail_episodes_meta.append({
+                                "ep": ep_num,
+                                "vid": vid_val,
+                                "title": f"Episode {ep_num}",
+                                "duration": item.get("duration"),
+                                "thumbnail": item.get("episode_cover") or item.get("cover") or cover,
+                                "url": f"https://hongguoduanju.com/detail?series_id={series_id}&vid={vid_val}",
+                            })
+                        detail_episodes_meta.sort(key=lambda x: x["ep"])
+                        if len(detail_episodes_meta) >= len(chapter_ids):
+                            chapter_ids = [ep_item["vid"] for ep_item in detail_episodes_meta]
             except Exception as e:
-                print(f"Failed to fetch detail API cover for {series_id}: {e}")
+                print(f"Failed to fetch detail API catalog for {series_id}: {e}")
 
         if not chapter_ids:
             m_single_vid = re.search(r'vid=(\d+)', final_url)
             if m_single_vid:
                 chapter_ids = [m_single_vid.group(1)]
 
-
         # Build episode list
-        if chapter_ids:
+        if detail_episodes_meta and len(detail_episodes_meta) == len(chapter_ids):
+            episodes = detail_episodes_meta
+        elif chapter_ids:
             for idx, chap_id in enumerate(chapter_ids, start=1):
                 episodes.append({
                     "ep": idx,
+                    "vid": str(chap_id),
                     "title": f"Episode {idx}",
-                    "url": f"https://changdunovel.com/ug/pages/video-list-share-novel?series_id={series_id}&vid={chap_id}"
+                    "url": f"https://hongguoduanju.com/detail?series_id={series_id}&vid={chap_id}"
                 })
-        else:
+        elif video_play_url or series_id:
             episodes.append({
                 "ep": 1,
                 "title": f"Episode 1 - {title}",
                 "url": final_url
             })
+        else:
+            return None
+
+        selected_episode_index = None
+        if shared_vid and chapter_ids:
+            try:
+                selected_episode_index = chapter_ids.index(str(shared_vid)) + 1
+            except ValueError:
+                selected_episode_index = None
         
         result = {
             "id": series_id or item_id,
@@ -1217,6 +1359,7 @@ def fetch_fanqie_item_data(target_url: str):
             "play_url": video_play_url,
             "series_id": series_id,
             "chapter_ids": chapter_ids,
+            "selected_episode_index": selected_episode_index,
             "episodes": episodes
         }
         FANQIE_ITEM_CACHE[clean_url] = result
@@ -1229,88 +1372,137 @@ def fetch_fanqie_item_data(target_url: str):
         return result
     except Exception as e:
         print(f"Error fetching Fanqie item data: {e}")
-        return {
-            "id": hashlib.md5(target_url.encode()).hexdigest()[:12],
-            "title": "Fanqie Short Drama",
-            "cover": "",
-            "description": "",
-            "final_url": target_url,
-            "play_url": "",
-            "series_id": "",
-            "chapter_ids": [],
-            "episodes": [{"ep": 1, "title": "Episode 1", "url": target_url}]
-        }
+        return None
 
-def resolve_fanqie_episode_stream(series_id: str, chapter_id: str):
+def _resolve_hongguo_web_protected_fallback(series_id: str, chapter_id: str, force_refresh: bool = False) -> str:
     """
-    Fetches exact play_url for a specific Fanqie/Changdu chapter ID.
-    Prioritizes official full-length web player streams (no 30s limit),
-    falling back to zlink share preview if player route is unavailable.
+    Secondary full-length web player fallback via hongguoduanju.com
+    POST /api/video/protected/fallback-play-info for web-accessible episodes.
+    """
+    if not series_id:
+        return ""
+    try:
+        sess = get_shared_session()
+        player_url = f"https://hongguoduanju.com/player/{series_id}"
+        web_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Referer": "https://hongguoduanju.com/",
+        }
+        r_player = sess.get(player_url, headers=web_headers, timeout=12)
+        if r_player.status_code != 200 or "_ROUTER_DATA" not in r_player.text:
+            return ""
+        idx = r_player.text.find("_ROUTER_DATA = ")
+        if idx == -1:
+            return ""
+        data, _ = json.JSONDecoder().raw_decode(r_player.text[idx + len("_ROUTER_DATA = "):])
+        loader_data = data.get("loaderData", {})
+
+        v1_tokens = []
+        for k, v in loader_data.items():
+            if isinstance(v, dict):
+                obj = v.get("pageData", v)
+                vpi = obj.get("video_player_info") if isinstance(obj, dict) else None
+                if isinstance(vpi, dict) and vpi.get("main_url") and not _is_truncated_preview_url(vpi["main_url"]):
+                    full_url = vpi["main_url"]
+                    enc = vpi.get("encrypt_info")
+                    if isinstance(enc, str):
+                        try:
+                            enc = json.loads(enc)
+                        except Exception:
+                            enc = {}
+                    spade_a = (enc.get("spade_a") if isinstance(enc, dict) else "") or vpi.get("spade_a", "")
+                    kid = (enc.get("kid") if isinstance(enc, dict) else "") or vpi.get("kid", "")
+                    if spade_a:
+                        ENCRYPT_INFO[full_url] = {"spade_a": spade_a, "kid": kid, "is_mobile": False}
+                    _set_cached_fanqie_stream(f"{series_id}_{chapter_id}", full_url)
+                    return full_url
+                sd = obj.get("seriesDetail") if isinstance(obj, dict) else None
+                if isinstance(sd, dict) and sd.get("vid_list"):
+                    v1_tokens = [str(x) for x in sd["vid_list"] if x]
+
+        if not v1_tokens:
+            return ""
+
+        target_v1 = ""
+        chap_str = str(chapter_id or "").strip()
+        if chap_str.startswith("v1_"):
+            target_v1 = chap_str
+        elif chap_str.isdigit():
+            ep_idx = None
+            cached_item = FANQIE_ITEM_CACHE.get(str(series_id)) or HONGGUO_ITEM_CACHE.get(str(series_id))
+            if cached_item:
+                c_list = cached_item.get("chapter_ids") or [str(e.get("vid") or e.get("url") or "") for e in cached_item.get("episodes", [])]
+                if chap_str in c_list:
+                    ep_idx = c_list.index(chap_str)
+            if ep_idx is None:
+                v_data = fetch_full_series_detail(str(series_id), generate_bytedance_signatures, sess)
+                if v_data and v_data.get("video_list"):
+                    vlist = sorted(
+                        v_data["video_list"],
+                        key=lambda it: int(it.get("vid_index") or 0) if str(it.get("vid_index") or "").isdigit() else 0,
+                    )
+                    for i, it in enumerate(vlist):
+                        if str(it.get("vid") or "") == chap_str:
+                            ep_idx = i
+                            break
+            if ep_idx is not None and 0 <= ep_idx < len(v1_tokens):
+                target_v1 = v1_tokens[ep_idx]
+
+        if not target_v1:
+            return ""
+
+        fb_resp = sess.post(
+            "https://hongguoduanju.com/api/video/protected/fallback-play-info",
+            json={"item_id": target_v1, "force_refresh": bool(force_refresh)},
+            headers={
+                **web_headers,
+                "Referer": player_url,
+                "Origin": "https://hongguoduanju.com",
+                "Accept": "application/json",
+            },
+            timeout=12,
+        )
+        if fb_resp.status_code == 200 and fb_resp.content:
+            fb_json = fb_resp.json()
+            main_url = str(fb_json.get("main_url") or "").strip()
+            if main_url and main_url.startswith("http") and not _is_truncated_preview_url(main_url):
+                url_exp = int(fb_json.get("url_expire") or 0)
+                ENCRYPT_INFO[main_url] = {"is_mobile": False, "spade_a": "", "kid": "", "expire_time": url_exp}
+                _set_cached_fanqie_stream(f"{series_id}_{chapter_id}", main_url, url_exp)
+                print(f"[Hongguo Web] Resolved full uncut fallback stream for {series_id}/{chapter_id}")
+                return main_url
+    except Exception as pe:
+        print(f"Player route lookup failed for {series_id}/{chapter_id}: {pe}")
+    return ""
+
+def resolve_fanqie_episode_stream(series_id: str, chapter_id: str, force_refresh: bool = False):
+    """
+    Fetches exact full-length play_url for a specific Fanqie/Hongguo/Changdu chapter ID.
+    Never substitutes truncated 30-second (&end=30) share preview clips for full episodes.
     """
     cache_key = f"{series_id}_{chapter_id}"
-    if cache_key in FANQIE_STREAM_CACHE:
-        return FANQIE_STREAM_CACHE[cache_key]
+    if not force_refresh:
+        cached_u = _get_cached_fanqie_stream(cache_key)
+        if cached_u:
+            return cached_u
 
-    # 0. Primary: Hongguo mobile 1080p API via Unidbg signer
-    if chapter_id and str(chapter_id).isdigit():
+    # 0. Primary: Hongguo V5 multi_video_model/preload/v1 1080p full-episode API
+    if chapter_id:
         try:
-            mobile_url = call_hongguo_mobile_api(series_id, str(chapter_id))
-            if mobile_url:
-                FANQIE_STREAM_CACHE[cache_key] = mobile_url
+            mobile_url = call_hongguo_mobile_api(series_id, str(chapter_id), force_refresh=force_refresh)
+            if mobile_url and not _is_truncated_preview_url(mobile_url):
+                exp = int(ENCRYPT_INFO.get(mobile_url, {}).get("expire_time") or 0)
+                _set_cached_fanqie_stream(cache_key, mobile_url, exp)
                 return mobile_url
         except Exception as e:
             print(f"[Fanqie] Mobile 1080p stream lookup error for {series_id}/{chapter_id}: {e}")
 
-    # 1. Fallback: Official Web Player endpoint (serves full-length uncut streams without &end=30)
-    if series_id:
-        try:
-            player_url = f"https://hongguoduanju.com/player/{series_id}"
-            if chapter_id:
-                player_url += f"/{chapter_id}"
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Referer": "https://hongguoduanju.com/"
-            }
-            r_player = requests.get(player_url, headers=headers, timeout=12)
-            if "_ROUTER_DATA" in r_player.text:
-                idx = r_player.text.find("_ROUTER_DATA = ")
-                if idx != -1:
-                    json_str = r_player.text[idx + len("_ROUTER_DATA = "):]
-                    dec = json.JSONDecoder()
-                    data, _ = dec.raw_decode(json_str)
-                    loader_data = data.get("loaderData", {})
-                    for k, v in loader_data.items():
-                        if "player_" in k and isinstance(v, dict):
-                            obj = v.get("pageData", v)
-                            vpi = obj.get("video_player_info")
-                            if vpi and vpi.get("main_url"):
-                                full_url = vpi["main_url"]
-                                FANQIE_STREAM_CACHE[cache_key] = full_url
-                                
-                                enc = vpi.get("encrypt_info")
-                                if isinstance(enc, str):
-                                    try: enc = json.loads(enc)
-                                    except: enc = {}
-                                spade_a = ""
-                                kid = ""
-                                if enc and isinstance(enc, dict) and enc.get("spade_a"):
-                                    spade_a = enc["spade_a"]
-                                    kid = enc.get("kid", "")
-                                elif vpi.get("spade_a"):
-                                    spade_a = vpi.get("spade_a")
-                                    kid = vpi.get("kid", "")
-                                    
-                                if spade_a:
-                                    ENCRYPT_INFO[full_url] = {
-                                        "spade_a": spade_a,
-                                        "kid": kid,
-                                        "is_mobile": False
-                                    }
-                                return full_url
-        except Exception as pe:
-            print(f"Player route lookup failed for {series_id}/{chapter_id}: {pe}")
+    # 1. Secondary: Official hongguoduanju.com web protected fallback-play-info (full-length uncut)
+    web_full_url = _resolve_hongguo_web_protected_fallback(series_id, str(chapter_id), force_refresh=force_refresh)
+    if web_full_url:
+        return web_full_url
 
-        # 2. Fallback: zlink schema preview with exact chapter verification
+    # 2. Last resort: zlink schema lookup — ONLY accepted if NOT a 30-second preview clip
     try:
         from urllib.parse import quote
         zlink_inner = "https://zlink.fqnovel.com/dhVGe?schemeParams=" + quote(json.dumps({"video_series_id": series_id, "video_id": series_id, "vid": chapter_id}))
@@ -1319,19 +1511,18 @@ def resolve_fanqie_episode_stream(series_id: str, chapter_id: str):
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
             "Referer": "https://changdunovel.com/"
         }
-        r = requests.get(page_url, headers=headers, timeout=15)
+        r = requests.get(page_url, impersonate="chrome", headers=headers, timeout=15)
         play_url = ""
-        if "window._ROUTER_DATA" in r.text:
-            idx = r.text.find("window._ROUTER_DATA = ")
+        if "_ROUTER_DATA" in r.text:
+            idx = r.text.find("_ROUTER_DATA = ")
             if idx != -1:
-                json_str = r.text[idx + len("window._ROUTER_DATA = "):]
+                json_str = r.text[idx + len("_ROUTER_DATA = "):]
                 dec = json.JSONDecoder()
                 data, _ = dec.raw_decode(json_str)
                 loader_data = data.get("loaderData", {})
-                page_data = next((v["pageData"] for k, v in loader_data.items() if isinstance(v, dict) and "pageData" in v), {})
+                page_data = next((v["pageData"] for k, v in loader_data.items() if isinstance(v, dict) and "pageData" in v and isinstance(v["pageData"], dict)), {})
                 play_url = page_data.get("series_data", {}).get("play_url") or page_data.get("play_url")
         
-        # Check Modern.js streaming router data: data-fn-args="..."
         if not play_url:
             import html as html_lib
             fn_matches = re.findall(r'data-fn-args="([^"]+)"', r.text)
@@ -1354,7 +1545,10 @@ def resolve_fanqie_episode_stream(series_id: str, chapter_id: str):
                     pass
 
         if play_url:
-            FANQIE_STREAM_CACHE[cache_key] = play_url
+            if _is_truncated_preview_url(play_url):
+                print(f"[Fanqie/Hongguo] Upstream zlink returned truncated 30s preview (&end=30) for {series_id}/{chapter_id}; refusing preview clip.")
+                return ""
+            _set_cached_fanqie_stream(cache_key, play_url)
             return play_url
     except Exception as e:
         print(f"Failed to resolve Fanqie stream for vid {chapter_id}: {e}")
@@ -2336,15 +2530,18 @@ def ensure_unidbg_signer_running():
 def ensure_hongguo_signer_running():
     return ensure_unidbg_signer_running()
 
-def call_hongguo_mobile_api(series_id: str, vid: str) -> str:
+def call_hongguo_mobile_api(series_id: str, vid: str, force_refresh: bool = False) -> str:
     """
     Calls Hongguo V5 multi_video_model/preload/v1 API with pure-Python V5 Medusa/Helios
     signatures and anonymous device registration to obtain full-length 1080p streams.
     """
     vid_str = str(vid or "").strip()
     if vid_str and not vid_str.isdigit() and series_id and str(series_id).isdigit():
-        # Map legacy v1_ token or index to numeric vid via full series detail
-        item = HONGGUO_ITEM_CACHE.get(str(series_id)) or fetch_hongguo_item_data(f"https://hongguoduanju.com/detail?series_id={series_id}")
+        item = (
+            HONGGUO_ITEM_CACHE.get(str(series_id))
+            or FANQIE_ITEM_CACHE.get(str(series_id))
+            or fetch_hongguo_item_data(f"https://hongguoduanju.com/detail?series_id={series_id}")
+        )
         if item and item.get("episodes"):
             for ep_obj in item["episodes"]:
                 cand = str(ep_obj.get("vid") or ep_obj.get("url") or "")
@@ -2353,34 +2550,43 @@ def call_hongguo_mobile_api(series_id: str, vid: str) -> str:
                     break
 
     if vid_str.isdigit():
+        if not force_refresh:
+            cached = _get_cached_fanqie_stream(f"{series_id}_{vid_str}")
+            if cached:
+                return cached
         try:
             track = HONGGUO_V5_CLIENT.resolve_stream(vid_str, session=get_shared_session())
             if track and track.get("main_url"):
                 main_url = track["main_url"]
-                ENCRYPT_INFO[main_url] = {
+                backup_url = track.get("backup_url", "")
+                exp_ts = int(track.get("expire_time") or 0)
+                meta_entry = {
                     "is_mobile": True,
                     "spade_a": track.get("spade_a", ""),
                     "kid": track.get("kid", ""),
                     "definition": track.get("definition", ""),
                     "codec_type": track.get("codec_type", ""),
                     "size": track.get("size", 0),
+                    "duration": track.get("duration", 0.0),
+                    "expire_time": exp_ts,
+                    "backup_url": backup_url,
                 }
-                print(f"[Hongguo V5] Chosen {track.get('definition')} ({track.get('codec_type')}) for vid {vid_str}")
+                ENCRYPT_INFO[main_url] = meta_entry
+                if backup_url:
+                    ENCRYPT_INFO[backup_url] = dict(meta_entry, backup_url="")
+                _set_cached_fanqie_stream(f"{series_id}_{vid_str}", main_url, exp_ts)
+                print(
+                    f"[Hongguo V5] Chosen {track.get('definition')} ({track.get('codec_type')}, "
+                    f"{track.get('duration') or 0:.1f}s) for vid {vid_str}"
+                )
                 return main_url
         except Exception as exc:
             print(f"[Hongguo V5] V5 preload lookup error for {series_id}/{vid_str}: {exc}")
 
     return ""
 
-def resolve_hongguo_episode_stream(series_id: str, vid: str) -> str:
-    # 1. Prioritize authenticated API call via signer to bypass 30s locks
-    api_stream_url = call_hongguo_mobile_api(series_id, vid)
-    if api_stream_url:
-        return api_stream_url
-        
-    # 2. Fallback to scraping the web player (might have 30s wall for locked eps)
-    print("Falling back to web scraper for Hongguo stream...")
-    return resolve_fanqie_episode_stream(series_id, vid)
+def resolve_hongguo_episode_stream(series_id: str, vid: str, force_refresh: bool = False) -> str:
+    return resolve_fanqie_episode_stream(series_id, vid, force_refresh=force_refresh)
 
 
 DRAMAPOPS_PASSPHRASE = "aNXhq3c67fuBMc2ae942"
@@ -3905,10 +4111,15 @@ async def _parse_drama_internal(req: ParseRequest, request_headers: Optional[dic
         if req.subdomain == "fanqie":
             target_url = req.slug if (req.slug and req.slug.startswith("http")) else f"https://v.douyin.com/{req.id}/"
             fanqie_item = await loop.run_in_executor(None, lambda: fetch_fanqie_item_data(target_url))
+            if not fanqie_item:
+                raise HTTPException(status_code=404, detail="Exact episode or series from this link could not be found.")
             return {
+                "id": fanqie_item["id"],
+                "series_id": fanqie_item.get("series_id", ""),
                 "title": fanqie_item["title"],
                 "cover": fanqie_item["cover"],
                 "description": fanqie_item["description"],
+                "selected_episode_index": fanqie_item.get("selected_episode_index"),
                 "episodes": fanqie_item["episodes"]
             }
 
@@ -4525,6 +4736,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
     video_url = None
     is_hls = None
     ts_resolved_dl_headers = None
+    fanqie_refresh_ref = None
 
     # =========================================================================
     # PHASE 1: Stream & Metadata Resolution (Governed by FETCH_SEM)
@@ -4539,6 +4751,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
         try:
             if provider == "fanqie_native" and slug:
                 loop = asyncio.get_running_loop()
+                fanqie_refresh_ref = (str(show_id), str(slug))
                 video_url = await loop.run_in_executor(None, lambda: resolve_hongguo_episode_stream(show_id, slug))
                 is_hls = ".m3u8" in video_url.lower() if video_url else False
             # Fast path for direct media links
@@ -4557,15 +4770,16 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 
                 chaps = fanqie_item.get("chapter_ids", []) if fanqie_item else []
                 series_id = fanqie_item.get("series_id", s_id) if fanqie_item else s_id
+                fanqie_refresh_ref = (series_id, chaps[ep - 1]) if (chaps and 0 < ep <= len(chaps)) else None
                 
                 if chaps and 0 < ep <= len(chaps):
                     chap_id = chaps[ep - 1]
                     video_url = await loop.run_in_executor(None, lambda: resolve_hongguo_episode_stream(series_id, chap_id))
                 
                 if not video_url and ep == 1 and fanqie_item:
-                    video_url = fanqie_item.get("play_url")
-                    if not video_url and fanqie_item.get("final_url"):
-                        video_url = fanqie_item.get("final_url")
+                    cand_play = fanqie_item.get("play_url")
+                    if cand_play and not _is_truncated_preview_url(cand_play):
+                        video_url = cand_play
                     
                 if video_url:
                     is_hls = ".m3u8" in video_url.lower()
@@ -4760,8 +4974,9 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                     eps_list = hongguo_item["episodes"]
                     if 0 < ep <= len(eps_list):
                         ep_data = eps_list[ep - 1]
-                        vid = ep_data.get("url")
+                        vid = ep_data.get("vid") or ep_data.get("url")
                         series_id = extract_hongguo_id(target_url) or s_id
+                        fanqie_refresh_ref = (series_id, str(vid))
                         video_url = await loop.run_in_executor(None, lambda: resolve_hongguo_episode_stream(series_id, vid))
                 
                 if video_url:
@@ -5181,9 +5396,9 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                     await broadcast_status({"type": "progress", "job_id": job_id, "data": active_downloads[job_id]})
                 return False
 
-            out_dir = os.path.join("downloads", clean_filename(show_title))
+            out_dir = os.path.join(BASE_DIR, "downloads", clean_filename(show_title))
             if not os.path.exists(out_dir):
-                os.makedirs(out_dir)
+                os.makedirs(out_dir, exist_ok=True)
             output_mp4 = os.path.join(out_dir, f"EP{ep}.mp4")
 
             # Save drama cover thumbnail image from local static if applicable
@@ -5264,52 +5479,87 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                 loop = asyncio.get_running_loop()
                 cancelling_flag = [False]
                 def download_direct_mp4():
-                    if subdomain == "toonspace" and ts_resolved_dl_headers:
-                        dl_headers = dict(ts_resolved_dl_headers)
-                    elif subdomain == "toonspace":
-                        dl_headers = build_media_download_headers(video_url, build_toonspace_auth_headers(request_headers))
-                    else:
-                        dl_headers = get_headers_for_subdomain(subdomain).copy()
-                    
-                    enc_info = ENCRYPT_INFO.get(video_url, {})
-                    is_mobile = enc_info.get("is_mobile", False)
+                    active_url = video_url
+                    refresh_pair = fanqie_refresh_ref
+
+                    def _prepare_headers_and_enc(cur_url: str):
+                        if subdomain == "toonspace" and ts_resolved_dl_headers:
+                            hdrs = dict(ts_resolved_dl_headers)
+                        elif subdomain == "toonspace":
+                            hdrs = build_media_download_headers(cur_url, build_toonspace_auth_headers(request_headers))
+                        else:
+                            hdrs = get_headers_for_subdomain(subdomain).copy()
+                        e_info = ENCRYPT_INFO.get(cur_url, {})
+                        mob = e_info.get("is_mobile", False)
+                        if "a=8662" in cur_url or mob:
+                            hdrs.pop("Referer", None)
+                        else:
+                            if "qznovelvod.com" in cur_url:
+                                hdrs["Referer"] = "https://hongguoduanju.com/"
+                            elif "fqnovel.com" in cur_url:
+                                hdrs["Referer"] = "https://changdunovel.com/"
+                            elif subdomain in ["fanqie", "hongguo"]:
+                                hdrs["Referer"] = "https://hongguoduanju.com/"
+                        return hdrs, e_info
+
+                    dl_headers, enc_info = _prepare_headers_and_enc(active_url)
+                    exp_ts = int(enc_info.get("expire_time") or _extract_stream_expiry(active_url) or 0)
+                    if exp_ts > 0 and (time.time() + 60) >= exp_ts and subdomain in ("fanqie", "hongguo") and refresh_pair:
+                        refreshed = resolve_hongguo_episode_stream(refresh_pair[0], refresh_pair[1], force_refresh=True)
+                        if refreshed:
+                            active_url = refreshed
+                            dl_headers, enc_info = _prepare_headers_and_enc(active_url)
+
                     spade_a = enc_info.get("spade_a", "")
-                    
-                    if "a=8662" in video_url or is_mobile:
-                        if "Referer" in dl_headers:
-                            del dl_headers["Referer"]
-                    else:
-                        if "qznovelvod.com" in video_url:
-                            dl_headers["Referer"] = "https://hongguoduanju.com/"
-                        elif "fqnovel.com" in video_url:
-                            dl_headers["Referer"] = "https://changdunovel.com/"
-                        elif subdomain in ["fanqie", "hongguo"]:
-                            dl_headers["Referer"] = "https://hongguoduanju.com/"
-                            
                     target_file = output_mp4 + ".tmp"
                     sess = get_shared_session()
-                    
-                    total_len = 0
-                    # Presigned AWS SigV4 GET URLs bind the HTTP method ('GET') into the signature;
-                    # skip HEAD for SigV4 URLs to avoid S3 403 SignatureDoesNotMatch.
-                    if "X-Amz-Signature=" not in video_url:
-                        try:
-                            h_res = sess.head(video_url, headers=dl_headers, timeout=6, verify=False)
-                            if h_res.status_code in [200, 206]:
-                                total_len = int(h_res.headers.get('content-length', 0))
-                        except Exception:
-                            pass
-                        
-                    if total_len == 0:
-                        try:
-                            g_probe = sess.get(video_url, headers=dl_headers, stream=True, timeout=6, verify=False)
+
+                    def _probe_or_failover():
+                        nonlocal active_url, dl_headers, enc_info, spade_a
+                        t_len = 0
+                        probe_status = 0
+                        if "X-Amz-Signature=" not in active_url:
                             try:
-                                if g_probe.status_code in [200, 206]:
-                                    total_len = int(g_probe.headers.get('content-length', 0))
-                            finally:
-                                g_probe.close()
-                        except Exception:
-                            pass
+                                h_res = sess.head(active_url, headers=dl_headers, timeout=6, verify=False)
+                                probe_status = h_res.status_code
+                                if h_res.status_code in [200, 206]:
+                                    t_len = int(h_res.headers.get('content-length', 0))
+                            except Exception:
+                                probe_status = -1
+                        if t_len == 0 and probe_status not in (403, 410):
+                            try:
+                                g_probe = sess.get(active_url, headers=dl_headers, stream=True, timeout=6, verify=False)
+                                try:
+                                    probe_status = g_probe.status_code
+                                    if g_probe.status_code in [200, 206]:
+                                        t_len = int(g_probe.headers.get('content-length', 0))
+                                finally:
+                                    g_probe.close()
+                            except Exception:
+                                probe_status = -1
+
+                        if probe_status in (403, 410, -1) and subdomain in ("fanqie", "hongguo"):
+                            b_url = enc_info.get("backup_url", "")
+                            if b_url:
+                                active_url = b_url
+                                dl_headers, enc_info = _prepare_headers_and_enc(active_url)
+                                spade_a = enc_info.get("spade_a", "")
+                            elif refresh_pair:
+                                refreshed = resolve_hongguo_episode_stream(refresh_pair[0], refresh_pair[1], force_refresh=True)
+                                if refreshed and refreshed != active_url:
+                                    active_url = refreshed
+                                    dl_headers, enc_info = _prepare_headers_and_enc(active_url)
+                                    spade_a = enc_info.get("spade_a", "")
+                            if "X-Amz-Signature=" not in active_url:
+                                try:
+                                    h2 = sess.head(active_url, headers=dl_headers, timeout=6, verify=False)
+                                    if h2.status_code in [200, 206]:
+                                        t_len = int(h2.headers.get('content-length', 0))
+                                except Exception:
+                                    pass
+                        return t_len
+
+                    total_len = _probe_or_failover()
                             
                     NUM_WORKERS = 4
                     use_multithread = total_len > (20 * 1024 * 1024)
@@ -5333,7 +5583,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                                 return False
                             r_headers = dl_headers.copy()
                             r_headers["Range"] = f"bytes={start_b}-{end_b}"
-                            res = sess.get(video_url, headers=r_headers, stream=True, timeout=30, verify=False)
+                            res = sess.get(active_url, headers=r_headers, stream=True, timeout=30, verify=False)
                             if res.status_code not in [200, 206]:
                                 if subdomain == "toonspace":
                                     raw_err = ""
@@ -5341,7 +5591,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                                         raw_err = res.text[:500]
                                     except Exception:
                                         pass
-                                    raise classify_http_download_failure(res.status_code, raw_err, media_url=video_url)
+                                    raise classify_http_download_failure(res.status_code, raw_err, media_url=active_url)
                                 raise Exception(f"Chunk {part_id} HTTP error: {res.status_code}")
                             with open(target_file, "r+b") as fp:
                                 fp.seek(start_b)
@@ -5360,7 +5610,14 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                             for future in as_completed(futures):
                                 future.result()
                     else:
-                        res = sess.get(video_url, headers=dl_headers, stream=True, timeout=30, verify=False)
+                        res = sess.get(active_url, headers=dl_headers, stream=True, timeout=30, verify=False)
+                        if res.status_code in (403, 410) and subdomain in ("fanqie", "hongguo") and refresh_pair:
+                            refreshed = resolve_hongguo_episode_stream(refresh_pair[0], refresh_pair[1], force_refresh=True)
+                            if refreshed:
+                                active_url = refreshed
+                                dl_headers, enc_info = _prepare_headers_and_enc(active_url)
+                                spade_a = enc_info.get("spade_a", "")
+                                res = sess.get(active_url, headers=dl_headers, stream=True, timeout=30, verify=False)
                         if res.status_code not in [200, 206]:
                             if subdomain == "toonspace":
                                 raw_err = ""
@@ -5368,7 +5625,7 @@ async def download_episode_task(subdomain: str, show_id: str, ep: int, show_titl
                                     raw_err = res.text[:500]
                                 except Exception:
                                     pass
-                                raise classify_http_download_failure(res.status_code, raw_err, media_url=video_url)
+                                raise classify_http_download_failure(res.status_code, raw_err, media_url=active_url)
                             raise Exception(f"CDN returned HTTP {res.status_code} while downloading stream")
                         aborted = False
                         with open(target_file, 'wb') as f:
@@ -5723,6 +5980,139 @@ async def process_cover_task(show_title: str, cover_url: str):
         except Exception as e:
             print(f"Error downloading cover {url}: {e}")
 
+_STREAM_PREP_LOCKS = {}
+
+def _resolve_playable_episode_mp4_sync(subdomain: str, show_id: str, ep: int, slug: Optional[str] = None) -> str:
+    """
+    Resolves, downloads, and decrypts (if Spade-protected) the complete MP4 for an episode
+    into a persistent local stream cache so HTML5 <video> and Range seekers receive
+    full-episode media with instant random-access seeking.
+    """
+    cache_dir = os.path.join(BASE_DIR, "downloads", ".stream_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    safe_sub = re.sub(r'[^a-zA-Z0-9_-]', '', str(subdomain))
+    safe_id = re.sub(r'[^a-zA-Z0-9_-]', '', str(show_id))
+    cached_mp4 = os.path.join(cache_dir, f"{safe_sub}_{safe_id}_EP{ep}.mp4")
+    if os.path.exists(cached_mp4) and os.path.getsize(cached_mp4) > 65536:
+        return cached_mp4
+
+    if subdomain in ("fanqie", "hongguo"):
+        target_url = slug if (slug and slug.startswith("http")) else (
+            f"https://hongguoduanju.com/detail?series_id={show_id}"
+        )
+        item = (
+            FANQIE_ITEM_CACHE.get(str(show_id))
+            or HONGGUO_ITEM_CACHE.get(str(show_id))
+            or (fetch_fanqie_item_data(target_url) if subdomain == "fanqie" else fetch_hongguo_item_data(target_url))
+        )
+        if not item:
+            raise HTTPException(status_code=404, detail="Series metadata not found.")
+        series_id = str(item.get("series_id") or item.get("id") or show_id)
+        eps_list = item.get("episodes") or []
+        chaps = item.get("chapter_ids") or []
+        chap_id = ""
+        if chaps and 0 < ep <= len(chaps):
+            chap_id = str(chaps[ep - 1])
+        elif eps_list and 0 < ep <= len(eps_list):
+            chap_id = str(eps_list[ep - 1].get("vid") or eps_list[ep - 1].get("url") or "")
+        if not chap_id:
+            raise HTTPException(status_code=404, detail=f"Episode {ep} not found in series {series_id}.")
+
+        stream_url = resolve_hongguo_episode_stream(series_id, chap_id)
+        if not stream_url:
+            raise HTTPException(status_code=502, detail="Full episode stream could not be resolved from upstream.")
+
+        enc_info = ENCRYPT_INFO.get(stream_url, {})
+        spade_a = enc_info.get("spade_a", "")
+        sess = get_shared_session()
+        dl_hdrs = {}
+        if not ("a=8662" in stream_url or enc_info.get("is_mobile", False)):
+            dl_hdrs["Referer"] = "https://hongguoduanju.com/"
+
+        tmp_raw = cached_mp4 + f".{os.getpid()}.raw.mp4"
+        tmp_out = cached_mp4 + f".{os.getpid()}.tmp.mp4"
+        try:
+            resp = sess.get(stream_url, headers=dl_hdrs, stream=True, timeout=30, verify=False)
+            if resp.status_code in (403, 410):
+                stream_url = resolve_hongguo_episode_stream(series_id, chap_id, force_refresh=True)
+                enc_info = ENCRYPT_INFO.get(stream_url, {})
+                spade_a = enc_info.get("spade_a", "")
+                resp = sess.get(stream_url, headers=dl_hdrs, stream=True, timeout=30, verify=False)
+            if resp.status_code not in (200, 206):
+                raise HTTPException(status_code=502, detail=f"Upstream media CDN returned HTTP {resp.status_code}.")
+            with open(tmp_raw, "wb") as fp:
+                for chunk in resp.iter_content(chunk_size=512 * 1024):
+                    if chunk:
+                        fp.write(chunk)
+            if spade_a:
+                from signer.spade import offline_decrypt
+                dec_res = offline_decrypt.offline_decrypt(spade_a, tmp_raw, tmp_out)
+                if not dec_res or not os.path.exists(tmp_out) or os.path.getsize(tmp_out) == 0:
+                    raise HTTPException(status_code=500, detail="Failed to decrypt episode media stream.")
+                os.replace(tmp_out, cached_mp4)
+            else:
+                os.replace(tmp_raw, cached_mp4)
+            return cached_mp4
+        finally:
+            for p in (tmp_raw, tmp_out):
+                if os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except Exception:
+                        pass
+
+    raise HTTPException(status_code=400, detail=f"Direct playback streaming not supported for subdomain '{subdomain}'.")
+
+@app.get("/api/stream/{subdomain}/{show_id}/{ep}")
+async def stream_episode_media(subdomain: str, show_id: str, ep: int, request: Request, slug: Optional[str] = None):
+    lock_key = f"{subdomain}_{show_id}_{ep}"
+    lock = _STREAM_PREP_LOCKS.setdefault(lock_key, asyncio.Lock())
+    async with lock:
+        mp4_path = await asyncio.to_thread(_resolve_playable_episode_mp4_sync, subdomain, show_id, ep, slug)
+
+    file_size = os.path.getsize(mp4_path)
+    range_header = request.headers.get("range") or request.headers.get("Range")
+    if range_header:
+        m_range = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if not m_range:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        start_s, end_s = m_range.group(1), m_range.group(2)
+        if start_s == "" and end_s != "":
+            suffix_len = int(end_s)
+            start = max(0, file_size - suffix_len)
+            end = file_size - 1
+        else:
+            start = int(start_s) if start_s else 0
+            end = int(end_s) if end_s else (file_size - 1)
+        if start >= file_size or start < 0 or end < start:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+        end = min(end, file_size - 1)
+        chunk_len = end - start + 1
+        with open(mp4_path, "rb") as fp:
+            fp.seek(start)
+            payload_bytes = fp.read(chunk_len)
+        return Response(
+            content=payload_bytes,
+            status_code=206,
+            media_type="video/mp4",
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(chunk_len),
+                "Cache-Control": "public, max-age=3600",
+            },
+        )
+
+    return FileResponse(
+        mp4_path,
+        media_type="video/mp4",
+        headers={
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(file_size),
+            "Cache-Control": "public, max-age=3600",
+        },
+    )
+
 @app.post("/api/download")
 async def start_download(req: DownloadRequest, request: Request):
     raw_req_headers = dict(request.headers) if request else {}
@@ -5847,9 +6237,9 @@ class FanqieSeriesRequest(BaseModel):
 async def enqueue_fanqie_series(req: FanqieSeriesRequest):
     enqueued = 0
     clean_title = clean_filename(req.title)
-    out_dir = os.path.join("downloads", clean_title)
+    out_dir = os.path.join(BASE_DIR, "downloads", clean_title)
     if not os.path.exists(out_dir):
-        os.makedirs(out_dir)
+        os.makedirs(out_dir, exist_ok=True)
 
     for item in req.episodes:
         ep = item.ep
